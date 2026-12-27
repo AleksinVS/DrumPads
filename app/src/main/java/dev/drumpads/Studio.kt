@@ -1,6 +1,7 @@
 package dev.drumpads
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -37,10 +38,13 @@ internal object Native {
 }
 
 internal class Studio(private val context: Context) {
-    val book = SongBook(context)
+    val book = SongBook(context, ::activateBank)
     var preview by mutableStateOf<BeatTemplate?>(null)
         private set
-    private val prefs = context.getSharedPreferences("studio", Context.MODE_PRIVATE)
+    private val devicePrefs = context.studioPrefs(null)
+    private var prefs = devicePrefs
+    private var bank: String? = null
+    private var waitingForBook = false
     private val main = Handler(Looper.getMainLooper())
     private companion object { val worker = Executors.newSingleThreadExecutor() }
     private var workerHandle = 0L // Worker owns lifetime. Main thread borrows only while ready.
@@ -51,11 +55,12 @@ internal class Studio(private val context: Context) {
     private val autosave = Runnable {
         val snapshot = pattern
         val spec = loop
-        worker.execute { saveLoop(spec, snapshot) }
+        val target = prefs
+        worker.execute { saveLoop(target, spec, snapshot) }
     }
 
-    private fun saveLoop(spec: LoopSpec, snapshot: LongArray) {
-        prefs.edit().putInt("bars", spec.bars)
+    private fun saveLoop(target: SharedPreferences, spec: LoopSpec, snapshot: LongArray) {
+        target.edit().putInt("bars", spec.bars)
             .putInt("numerator", spec.numerator)
             .putInt("denominator", spec.denominator)
             .putString("notes", snapshot.joinToString(",")).commit()
@@ -67,19 +72,20 @@ internal class Studio(private val context: Context) {
         private set
     var bpm by mutableIntStateOf(prefs.getInt("bpm", 120).coerceIn(50, 220))
         private set
-    var loop by mutableStateOf(LoopSpec(
+    private fun storedLoop() = LoopSpec(
         bars = prefs.getInt("bars", 2),
         numerator = prefs.getInt("numerator", 4),
         denominator = prefs.getInt("denominator", 4)
-    ))
+    )
+    var loop by mutableStateOf(storedLoop())
         private set
     var click by mutableStateOf(prefs.getBoolean("click", false))
         private set
     var continuous by mutableStateOf(prefs.getBoolean("continuous", false))
         private set
-    val levels = names.indices.map {
-        Level(prefs.getFloat("g$it", 1f), prefs.getFloat("p$it", 0f), prefs.getFloat("t$it", 0f))
-    }.toMutableStateList()
+    private fun storedLevel(i: Int) =
+        Level(prefs.getFloat("g$i", 1f), prefs.getFloat("p$i", 0f), prefs.getFloat("t$i", 0f))
+    val levels = names.indices.map(::storedLevel).toMutableStateList()
     var custom by mutableStateOf(emptySet<Int>())
         private set
     var pattern by mutableStateOf(LongArray(0))
@@ -115,7 +121,7 @@ internal class Studio(private val context: Context) {
 
     fun enableMidi(value: Boolean) {
         midiEnabled = value
-        prefs.edit().putBoolean("midi", value).apply()
+        devicePrefs.edit().putBoolean("midi", value).apply()
         if (value && ready) midi.start() else midi.stop()
     }
 
@@ -208,7 +214,7 @@ internal class Studio(private val context: Context) {
     fun toggleClick() {
         click = !click
         command(Cmd.Click, if (click) 1 else 0)
-        prefs.edit().putBoolean("click", click).apply()
+        devicePrefs.edit().putBoolean("click", click).apply()
     }
 
     fun recordingMode(enabled: Boolean) {
@@ -218,7 +224,7 @@ internal class Studio(private val context: Context) {
             return
         }
         continuous = enabled
-        prefs.edit().putBoolean("continuous", enabled).apply()
+        devicePrefs.edit().putBoolean("continuous", enabled).apply()
     }
 
     fun mix(pad: Int, value: Level) {
@@ -261,15 +267,43 @@ internal class Studio(private val context: Context) {
         }
     }
 
+    fun editorState(includeLoop: Boolean, linked: String?) = EditorState(
+        count, kit, levels.toList(), bpm, loop, if (includeLoop) pattern else longArrayOf(),
+        linked?.takeIf { id -> includeLoop && book.song.patterns.any { it.id == id } }
+    )
+
+    // Imported projects get isolated editor preferences and WAV files. A stream
+    // that closes later must still save to the bank it was opened with.
+    private fun activateBank(id: String?) {
+        if (bank == id) {
+            if (waitingForBook && resumed) resume()
+            return
+        }
+        val reopen = resumed
+        if (reopen) pause()
+        bank = id
+        prefs = context.studioPrefs(id)
+        count = prefs.getInt("count", 12).coerceIn(1, names.size)
+        kit = prefs.getInt("kit", 0).coerceIn(kits.indices)
+        bpm = prefs.getInt("bpm", 120).coerceIn(50, 220)
+        loop = storedLoop()
+        levels.indices.forEach { levels[it] = storedLevel(it) }
+        pattern = longArrayOf()
+        custom = emptySet()
+        if (reopen) resume()
+    }
+
     private data class Setup(val bpm: Int, val loop: LoopSpec, val kit: Int, val click: Boolean,
-                             val continuous: Boolean, val levels: FloatArray)
+                             val continuous: Boolean, val levels: FloatArray,
+                             val prefs: SharedPreferences, val folder: File)
     private fun setup() = Setup(bpm, loop, kit, click, continuous,
-        levels.flatMap { listOf(it.gain, it.pan, it.pitch) }.toFloatArray())
-    private fun sampleFile(pad: Int) = AtomicFile(File(context.filesDir, "pad-$pad.wav"))
+        levels.flatMap { listOf(it.gain, it.pan, it.pitch) }.toFloatArray(),
+        prefs, context.sampleDirectory(bank))
+    private fun sampleFile(folder: File, pad: Int) = AtomicFile(File(folder, "pad-$pad.wav"))
 
     private fun open(config: Setup, offline: Boolean, loaded: MutableSet<Int>): Long {
         // Earlier 4/4 projects stored the same decimal codes as 32-bit integers.
-        val notes = prefs.getString("notes", "").orEmpty().split(',').mapNotNull { it.toLongOrNull() }.toLongArray()
+        val notes = config.prefs.getString("notes", "").orEmpty().split(',').mapNotNull { it.toLongOrNull() }.toLongArray()
         val spec = config.loop
         val id = Native.create(offline, config.bpm, spec.bars, spec.numerator, spec.denominator,
             config.kit, config.click, config.levels, notes)
@@ -279,7 +313,7 @@ internal class Studio(private val context: Context) {
                 check(Native.send(id, Cmd.Continuous.ordinal, 1, 0f, 0f, 0f))
             }
             for (i in names.indices) {
-                val file = sampleFile(i)
+                val file = sampleFile(config.folder, i)
                 if (!file.baseFile.exists()) continue
                 val sample = file.openRead().buffered().use { Wave.read(it) }
                 if (Native.sample(id, i, sample.rate, sample.mono)) loaded.add(i)
@@ -295,6 +329,8 @@ internal class Studio(private val context: Context) {
     // opening cannot publish a stale pointer after pause/resume or a route change.
     fun resume() {
         resumed = true
+        waitingForBook = !book.loaded
+        if (waitingForBook) return
         val token = ++generation
         val config = setup()
         error = null
@@ -336,11 +372,12 @@ internal class Studio(private val context: Context) {
         progress = 0f
         saveSettings()
         val spec = loop
+        val target = prefs
         worker.execute {
             if (workerHandle != 0L) {
                 val notes = Native.close(workerHandle)
                 workerHandle = 0L
-                saveLoop(spec, notes)
+                saveLoop(target, spec, notes)
             }
         }
     }
@@ -369,11 +406,15 @@ internal class Studio(private val context: Context) {
         if (reopen) resume()
     }
 
-    fun loadSample(pad: Int, uri: Uri?) = withFiles {
-        val file = sampleFile(pad)
+    fun loadSample(pad: Int, uri: Uri?) {
+        val file = sampleFile(context.sampleDirectory(bank), pad)
+        withFiles { replaceSample(file, uri) }
+    }
+
+    private fun replaceSample(file: AtomicFile, uri: Uri?) {
         if (uri == null) {
             file.delete()
-            return@withFiles
+            return
         }
         val temp = File.createTempFile("import", ".wav", context.cacheDir)
         try {

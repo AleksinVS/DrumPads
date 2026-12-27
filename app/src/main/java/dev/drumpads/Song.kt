@@ -5,6 +5,11 @@ import kotlin.math.roundToLong
 
 internal fun newId() = UUID.randomUUID().toString()
 
+// Keep names portable, including pasted text and emoji at the length limit.
+internal fun String.projectLabel(limit: Int = 64) = take(limit)
+    .dropLastWhile { it.isHighSurrogate() }
+    .map { if (it.isISOControl()) ' ' else it }.joinToString("")
+
 internal data class Beat(
     val title: String, val loop: LoopSpec, val notes: LongArray, val bpm: Int, val kit: Int,
     val id: String = newId()

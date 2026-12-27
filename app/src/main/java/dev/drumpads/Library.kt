@@ -10,7 +10,7 @@ import androidx.compose.ui.unit.dp
 
 @Composable
 internal fun EntryName(value: String, label: String, update: (String) -> Unit) {
-    OutlinedTextField(value, { update(it.take(60)) }, Modifier.fillMaxWidth(),
+    OutlinedTextField(value, { update(it.projectLabel(60)) }, Modifier.fillMaxWidth(),
         singleLine = true, label = { Text(label) })
 }
 

@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -18,6 +20,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -27,6 +30,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
 private val byStyle = beatTemplates.groupBy { it.style }
+private val originalStyles = byStyle.keys.take(12)
+private val newStyles = byStyle.keys.drop(12)
 
 @Composable
 internal fun TemplatePicker(
@@ -36,19 +41,36 @@ internal fun TemplatePicker(
     onChoose: (BeatTemplate) -> Unit,
     close: () -> Unit
 ) {
-    var style by rememberSaveable {
-        mutableStateOf(preview?.style?.takeIf { it in byStyle } ?: byStyle.keys.first())
+    var originalStyle by rememberSaveable {
+        mutableStateOf(preview?.style?.takeIf { it in originalStyles } ?: originalStyles.first())
     }
-    val changeStyle: (String) -> Unit = { newStyle ->
-        if (style != newStyle) {
+    var newStyle by rememberSaveable {
+        mutableStateOf(preview?.style?.takeIf { it in newStyles } ?: newStyles.firstOrNull().orEmpty())
+    }
+    var showNew by rememberSaveable { mutableStateOf(preview != null && preview.style in newStyles) }
+    val style = if (showNew) newStyle else originalStyle
+    val changeStyle: (String) -> Unit = { selected ->
+        if (style != selected) {
             if (preview != null) onListen(null)
-            style = newStyle
+            showNew = selected in newStyles
+            if (showNew) newStyle = selected else originalStyle = selected
         }
     }
+    val switchGroup: (Boolean) -> Unit = { changeStyle(if (it) newStyle else originalStyle) }
 
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         BoxWithConstraints(Modifier.padding(12.dp), contentAlignment = Alignment.Center) {
-            val wide = maxWidth >= 600.dp && maxHeight < 540.dp
+            val wide = maxWidth >= 540.dp && maxHeight < 540.dp
+            // Reserve room for all three previews before letting the genre grid
+            // grow. On short screens both panes can still scroll independently.
+            val room = (maxHeight - 20.dp - 48.dp - 12.dp).coerceAtLeast(0.dp)
+            val genreHeight = (room - 194.dp).coerceIn(minOf(157.dp, room * .55f), room * .62f)
+            val previews: @Composable (Modifier) -> Unit = { modifier ->
+                key(style) {
+                    TemplateList(style, preview, ready, onListen, onChoose,
+                        modifier.verticalScroll(rememberScrollState()))
+                }
+            }
             Column(
                 Modifier.widthIn(max = if (wide) 760.dp else 480.dp).fillMaxWidth()
                     .clip(RoundedCornerShape(24.dp)).background(surface)
@@ -61,16 +83,14 @@ internal fun TemplatePicker(
                 }
                 if (wide) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        StyleGrid(style, changeStyle, Modifier.weight(.46f).verticalScroll(rememberScrollState()))
-                        TemplateList(style, preview, ready, onListen, onChoose,
-                            Modifier.weight(.54f).verticalScroll(rememberScrollState()))
+                        GenrePanel(style, showNew, switchGroup, changeStyle, Modifier.weight(.46f))
+                        previews(Modifier.weight(.54f))
                     }
                 } else {
-                    Column(Modifier.verticalScroll(rememberScrollState())) {
-                        StyleGrid(style, changeStyle, Modifier.fillMaxWidth())
-                        Spacer(Modifier.height(14.dp))
-                        TemplateList(style, preview, ready, onListen, onChoose, Modifier.fillMaxWidth())
-                    }
+                    GenrePanel(style, showNew, switchGroup, changeStyle,
+                        Modifier.fillMaxWidth().heightIn(max = genreHeight))
+                    Spacer(Modifier.height(12.dp))
+                    previews(Modifier.fillMaxWidth().weight(1f, fill = false))
                 }
             }
         }
@@ -78,11 +98,42 @@ internal fun TemplatePicker(
 }
 
 @Composable
-private fun StyleGrid(style: String, onStyle: (String) -> Unit, modifier: Modifier) {
+private fun GenrePanel(
+    style: String, showNew: Boolean, onGroup: (Boolean) -> Unit,
+    onStyle: (String) -> Unit, modifier: Modifier
+) {
+    val originalScroll = rememberScrollState()
+    val newScroll = rememberScrollState()
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (newStyles.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().clip(rounded).background(bg).selectableGroup().padding(3.dp)) {
+                for (recent in listOf(false, true)) {
+                    val active = recent == showNew
+                    val title = if (recent) "Новые · ${newStyles.size}" else "Основные · ${originalStyles.size}"
+                    Box(
+                        Modifier.weight(1f).heightIn(min = 42.dp).clip(RoundedCornerShape(11.dp))
+                            .background(if (active) mint else bg)
+                            .selectable(active, role = Role.Tab) { onGroup(recent) }
+                            .padding(horizontal = 3.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(title, color = if (active) bg else ink, textAlign = TextAlign.Center,
+                            fontWeight = FontWeight.SemiBold, fontSize = 14.sp, lineHeight = 17.sp)
+                    }
+                }
+            }
+        }
+        StyleGrid(if (showNew) newStyles else originalStyles, style, onStyle,
+            Modifier.fillMaxWidth().verticalScroll(if (showNew) newScroll else originalScroll))
+    }
+}
+
+@Composable
+private fun StyleGrid(styles: List<String>, style: String, onStyle: (String) -> Unit, modifier: Modifier) {
     BoxWithConstraints(modifier) {
-        val columns = if (maxWidth < 264.dp) 2 else 3
+        val columns = if (maxWidth < 276.dp * LocalDensity.current.fontScale.coerceIn(1f, 1.3f)) 2 else 3
         Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            byStyle.keys.chunked(columns).forEach { genres ->
+            styles.chunked(columns).forEach { genres ->
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     genres.forEach { genre ->
                         val active = style == genre

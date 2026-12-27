@@ -10,8 +10,10 @@ class BeatTemplatesTest {
     fun threeNamedChoicesForEachRequestedStyle() {
         val styles = listOf(
             "Hip-Hop", "Rap", "Trap", "Metal", "DeathMetal", "RapCore",
-            "Pop", "Shuffle", "Jazz", "Blues", "Club Dance", "Folk"
+            "Pop", "Shuffle", "Jazz", "Blues", "Club Dance", "Folk",
+            "UK Garage", "Drum & Bass", "Amapiano", "Afrobeats", "Phonk", "Jersey Club"
         )
+        assertEquals(54, beatTemplates.size)
         assertEquals(styles.associateWith { 3 }, beatTemplates.groupingBy { it.style }.eachCount())
         for ((style, choices) in beatTemplates.groupBy { it.style }) {
             val titles = choices.map { it.title.trim() }

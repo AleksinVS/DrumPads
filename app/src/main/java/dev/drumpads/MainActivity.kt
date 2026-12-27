@@ -61,7 +61,7 @@ private val recordRed = Color(0xFFFF626B)
 internal val mint = Color(0xFF8CD4C2)
 internal val rounded = RoundedCornerShape(14.dp)
 private val tabs = listOf("Пэды", "Шаги", "Композиция", "Микшер")
-private enum class Panel { Count, Kit, Tempo, Menu, Erase, Templates, Library, Save, SaveTrack, Projects }
+private enum class Panel { Count, Kit, Tempo, Menu, Erase, Templates, Library, Save, SaveTrack, Projects, Transfer }
 
 @Composable
 private fun Workstation(s: Studio) {
@@ -143,7 +143,7 @@ private fun Workstation(s: Studio) {
                         when (page) {
                             0 -> Pads(s)
                             1 -> Steps(s)
-                            2 -> if (book.loaded) Arrangement(s) { navigate(1) } else Text("Открываю проект…")
+                            2 -> if (book.loaded) Arrangement(s, { panel = Panel.Transfer }) { navigate(1) } else Text("Открываю проект…")
                             else -> MixerPanel(s) {
                                 target = it
                                 load.launch(arrayOf("audio/*", "application/octet-stream"))
@@ -166,6 +166,7 @@ private fun Workstation(s: Studio) {
             }
 
             val close = { s.saveSettings(); panel = null }
+            ProjectTransfer(s, panel == Panel.Transfer, close) { navigate(2) }
             when (panel) {
                 Panel.Count -> Sheet("Количество пэдов", close) {
                     for (row in 0..4) {
@@ -208,6 +209,9 @@ private fun Workstation(s: Studio) {
                         panel = Panel.SaveTrack
                     }
                     Choice("Мои треки и проекты", false, Modifier.fillMaxWidth(), available) { panel = Panel.Projects }
+                    Choice("Экспорт и импорт проекта", false, Modifier.fillMaxWidth(), book.loaded && !s.recording) {
+                        panel = Panel.Transfer
+                    }
                     if (s.recording) Note("Завершите запись, чтобы открыть библиотеку.")
                     Choice("Сохранить WAV", false, Modifier.fillMaxWidth(), s.pattern.isNotEmpty() && s.ready) {
                         close()
@@ -235,7 +239,7 @@ private fun Workstation(s: Studio) {
                         Choice("Очистить", true, Modifier.weight(1f)) { s.command(Cmd.Clear); close() }
                     }
                 }
-                null -> Unit
+                Panel.Transfer, null -> Unit
             }
         }
     }

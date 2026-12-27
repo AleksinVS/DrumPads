@@ -38,9 +38,9 @@ internal class SongRenderer(
     val frames = clock.frames[region.end] - clock.frames[region.start]
     @Volatile var tracks = clock.song.tracks
 
-    fun loadSamples(context: Context) {
+    fun loadSamples(directory: File) {
         for (pad in levels.indices) {
-            val file = AtomicFile(File(context.filesDir, "pad-$pad.wav"))
+            val file = AtomicFile(File(directory, "pad-$pad.wav"))
             if (!file.baseFile.exists()) continue
             val sample = file.openRead().use { Wave.read(it) }
             check(SongNative.sample(id, pad, sample.rate, sample.mono))
@@ -91,6 +91,7 @@ internal class SongRenderer(
 }
 
 internal class SongAudio(private val context: Context, private val message: (String) -> Unit) {
+    var sampleDirectory = context.filesDir
     private val main = Handler(Looper.getMainLooper())
     private val audio = Executors.newSingleThreadExecutor()
     @Volatile private var generation = 0
@@ -111,6 +112,7 @@ internal class SongAudio(private val context: Context, private val message: (Str
 
     fun play(song: Song, levels: List<Level>, start: Int) {
         if (exporting) return
+        val samples = sampleDirectory
         stop()
         playing = true
         val token = generation
@@ -121,7 +123,7 @@ internal class SongAudio(private val context: Context, private val message: (Str
                 if (token != generation) return@execute
                 SongRenderer(SongClock(song), levels, region).use { renderer ->
                     active = renderer
-                    renderer.loadSamples(context)
+                    renderer.loadSamples(samples)
                     if (token == generation) stream(renderer, token, song.region != null)
                 }
             } catch (e: Exception) {
@@ -177,6 +179,7 @@ internal class SongAudio(private val context: Context, private val message: (Str
 
     fun export(song: Song, levels: List<Level>, uri: Uri) {
         if (exporting) return
+        val samples = sampleDirectory
         stop()
         exporting = true
         audio.execute {
@@ -186,7 +189,7 @@ internal class SongAudio(private val context: Context, private val message: (Str
                     "WAV больше 4 ГБ. Уменьшите число тактов."
                 }
                 SongRenderer(clock, levels, Region(0, song.bars)).use { renderer ->
-                    renderer.loadSamples(context)
+                    renderer.loadSamples(samples)
                     val stream = context.contentResolver.openOutputStream(uri, "wt") ?: error("Нет доступа к WAV")
                     stream.buffered().use { Wave.write(it, 48000, renderer.frames.toInt(), renderer::render) }
                 }

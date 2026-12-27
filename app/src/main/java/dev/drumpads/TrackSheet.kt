@@ -33,7 +33,7 @@ internal fun TrackSheet(
         OutlinedTextField(
             value = name,
             onValueChange = { input ->
-                name = input.take(64)
+                name = input.projectLabel()
                 change(track.copy(name = name.trim().ifEmpty { "Дорожка" }))
             },
             modifier = Modifier.fillMaxWidth(),

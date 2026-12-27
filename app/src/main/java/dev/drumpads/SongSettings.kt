@@ -74,7 +74,7 @@ internal fun SongSettings(book: SongBook, close: () -> Unit) {
     val bars = length.toIntOrNull() ?: 0
     val region = song.region?.takeIf { it.start < bars }?.let { it.copy(end = minOf(it.end, bars)) }
     Sheet("Параметры композиции", close) {
-        OutlinedTextField(title, { title = it.take(64) }, Modifier.fillMaxWidth(),
+        OutlinedTextField(title, { title = it.projectLabel() }, Modifier.fillMaxWidth(),
             label = { Text("Название") }, singleLine = true)
         BarInput("Тактов", length, Song.MAX_BARS) { length = it }
         when {
@@ -106,7 +106,7 @@ internal fun MarkerSheet(book: SongBook, close: () -> Unit) {
     var customMeter by rememberSaveable(song.id, bar) { mutableStateOf(current?.meter != null) }
     var meter by remember(song.id, bar) { mutableStateOf(song.meterAt(bar)) }
     Sheet("Маркеры · такт ${bar + 1}", close) {
-        OutlinedTextField(name, { name = it.take(64) }, Modifier.fillMaxWidth(),
+        OutlinedTextField(name, { name = it.projectLabel() }, Modifier.fillMaxWidth(),
             label = { Text("Название маркера") }, singleLine = true,
             placeholder = { Text("Например, припев") })
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

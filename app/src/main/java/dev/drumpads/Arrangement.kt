@@ -21,7 +21,7 @@ import androidx.compose.ui.unit.sp
 private enum class Popup { Menu, Projects, Save, Tracks, Settings, Marker, Region, Add, Clip, Repeat, Mixer, Edit, Help }
 
 @Composable
-internal fun Arrangement(s: Studio, edit: () -> Unit) {
+internal fun Arrangement(s: Studio, transfer: () -> Unit, edit: () -> Unit) {
     val book = s.book
     val song = book.song
     val audio = book.audio
@@ -129,6 +129,10 @@ internal fun Arrangement(s: Studio, edit: () -> Unit) {
             Text(song.name, color = mint)
             Choice("Сохранить трек", true, Modifier.fillMaxWidth()) { popup = Popup.Save }
             Choice("Мои треки и проекты", false, Modifier.fillMaxWidth()) { popup = Popup.Projects }
+            Choice("Экспорт и импорт проекта", false, Modifier.fillMaxWidth(), !audio.exporting) {
+                close()
+                transfer()
+            }
             Choice("Темп, размер и длина", false, Modifier.fillMaxWidth()) { popup = Popup.Settings }
             Choice("Маркеры и смена темпа", false, Modifier.fillMaxWidth()) { popup = Popup.Marker }
             Choice("Зациклить участок", false, Modifier.fillMaxWidth()) { popup = Popup.Region }
@@ -224,7 +228,7 @@ internal fun Projects(book: SongBook, close: () -> Unit) {
                 close()
             }
         }
-        Note("Композиции сохраняются на устройстве. У каждого проекта своя библиотека паттернов.")
+        Note("Копия получает свою библиотеку паттернов. Рабочий луп, звуки и микшер пэдов остаются общими с оригиналом.")
         HorizontalLine()
         book.names.forEach { (id, title) ->
             Choice(title, id == song.id, Modifier.fillMaxWidth()) {
@@ -247,7 +251,7 @@ internal fun SaveTrack(s: Studio, fromLoop: Boolean, close: () -> Unit) {
         if (used) Note("Уже есть трек с таким названием. Введите другое имя.")
         if (fromLoop) Note("Текущий луп откроется как отдельный проект с одной дорожкой.")
         else Note("Сохранится отдельная копия композиции с паттернами, дорожками, маркерами и микшером.")
-        Note("Чтобы открыть её позже, выберите «Мои треки и проекты».")
+        Note("Рабочий луп и звуки пэдов общие с исходным проектом. Открыть трек можно через «Мои треки и проекты».")
         Choice(if (busy) "Сохранение…" else "Сохранить", true, Modifier.fillMaxWidth(),
             !busy && title.isNotBlank() && !used && book.loaded) {
             busy = true

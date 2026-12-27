@@ -66,10 +66,12 @@ void firstTakeAndOverdub(Mixer& mixer) {
     t.hit(1);   // At the same instant as a previously recorded event.
     CHECK(t.takeFlashes() == 1u);
     advance(t, 3 * kBeat);
-    CHECK(t.isRecording() && !t.takeFlashes());
+    CHECK(!t.isRecording() && t.isPlaying() && !t.takeFlashes());
+    t.record();
+    CHECK(t.isRecording() && !t.isArmed());
     t.hit(1); // Insert at the beginning, ahead of the second beat.
     advance(t, kBeat);
-    CHECK(!t.isRecording() && t.takeFlashes() == (1u << 24));
+    CHECK(t.isRecording() && t.takeFlashes() == (1u << 24));
     advance(t, 1);
     CHECK(t.takeFlashes() == 3u);
     t.stop();
@@ -89,6 +91,110 @@ void firstTakeAndOverdub(Mixer& mixer) {
     CHECK(t.isPlaying() && t.isRecording() && !t.isArmed());
     t.record();
     CHECK(!t.isRecording() && t.isPlaying());
+    t.clear();
+}
+
+void recordToLoopEnd(Mixer& mixer) {
+    Transport t(kRate, mixer);
+    t.setLoop(3, 7, 8);
+    t.setBpm(137);
+    // At 137 BPM the boundary falls between frames. Round cumulative time.
+    const auto boundary = [](int pass) {
+        return static_cast<int>((pass * 21LL * kRate * 30 + 136) / 137);
+    };
+    t.toggleStep(24, 0);
+    t.play();
+    const int start = boundary(1) / 2;
+    advance(t, start);
+    CHECK(t.takeFlashes() == (1u << 24));
+    t.record();
+    t.hit(24);
+    advance(t, boundary(1) - start - 1);
+    CHECK(t.isRecording() && t.eventCount() == 2);
+    t.hit(24); // Still eligible on the very last frame.
+    float block[8];
+    t.render(block, 4); // One frame in the take, three in the next pass.
+    CHECK(!t.isRecording() && !t.isArmed() && t.isPlaying());
+    CHECK(t.eventCount() == 3 && t.takeFlashes() == (1u << 24));
+    CHECK(block[0] > 0 && block[2] > 0 && block[6] == 0);
+    t.hit(24);
+    t.render(block, 1);
+    CHECK(block[0] > 0 && t.eventCount() == 3); // Live monitoring only.
+
+    int total = boundary(1) + 4;
+    for (int pass = 2; pass <= 5; ++pass) {
+        advance(t, boundary(pass) - total);
+        CHECK(t.isPlaying() && !t.isRecording() && t.takeFlashes() == (1u << 24));
+        t.hit(24);
+        CHECK(t.eventCount() == 3);
+        total = boundary(pass);
+    }
+
+    advance(t, start);
+    t.record(); // A single press resumes at the current position.
+    CHECK(t.isRecording() && !t.isArmed());
+    t.hit(24);
+    advance(t, boundary(6) - total - start - 1);
+    CHECK(t.isRecording() && t.eventCount() == 4);
+    advance(t, 1);
+    CHECK(!t.isRecording() && t.isPlaying());
+    t.clear();
+}
+
+void continuousRecording(Mixer& mixer) {
+    Transport t(kRate, mixer);
+    t.setLoop(2, 7, 8);
+    const int loop = 7 * kBeat;
+    t.setContinuous(true);
+    CHECK(!t.isRecording() && !t.isPlaying());
+    t.record();
+    advance(t, 123);
+    CHECK(t.isArmed() && t.progress() == 0);
+    t.hit(24);
+    advance(t, kBeat);
+    t.hit(1);
+    advance(t, loop - kBeat / 2);
+    CHECK(t.isRecording() && t.isPlaying() && !t.isArmed());
+    t.hit(2); // Insert between the two hits from the first pass.
+    advance(t, loop);
+    t.hit(3);
+    Pattern out;
+    t.exportPattern(out);
+    CHECK(out.count == 4 && out.events[0].tick == 0);
+    CHECK(out.events[1].tick == kQuarter / 2 && out.events[1].pad == 2);
+    CHECK(out.events[2].tick == kQuarter / 2 && out.events[2].pad == 3);
+    CHECK(out.events[3].tick == kQuarter && out.events[3].pad == 1);
+    t.record();
+    advance(t, loop);
+    t.hit(4);
+    CHECK(t.isPlaying() && !t.isRecording() && t.eventCount() == 4);
+
+    t.setContinuous(false);
+    t.record();
+    advance(t, loop - kBeat / 2 - 1);
+    t.setContinuous(true); // Keep recording across the imminent boundary.
+    advance(t, 2);
+    CHECK(t.isRecording());
+    t.setContinuous(false); // Finish this pass before stopping.
+    t.hit(5);
+    advance(t, loop - 2);
+    CHECK(t.isRecording() && t.eventCount() == 5);
+    advance(t, 1);
+    CHECK(!t.isRecording() && t.isPlaying());
+
+    t.setContinuous(true);
+    CHECK(!t.isRecording());
+    t.record();
+    t.stop();
+    CHECK(!t.isPlaying() && !t.isRecording());
+    t.record();
+    advance(t, loop);
+    CHECK(t.isRecording()); // Stop preserves the mode.
+    t.play();
+    CHECK(t.isPlaying() && !t.isRecording());
+    t.record();
+    t.setLoop(1, 4, 4);
+    CHECK(!t.isPlaying() && !t.isRecording());
     t.clear();
 }
 
@@ -289,14 +395,20 @@ void limits(Mixer& mixer) {
     CHECK(t.eventCount() == 1);
     t.setLoop(4, 4, 4);
     CHECK(!t.eventCount());
-    t.record();
-    for (int i = 0; i < Pattern::kMaxEvents + 1; ++i) t.hit(24);
-    CHECK(t.isFull() && !t.isRecording() && t.eventCount() == Pattern::kMaxEvents);
-    t.toggleStep(0, 1);
-    CHECK(t.eventCount() == Pattern::kMaxEvents);
-    t.toggleStep(24, 0);
-    CHECK(!t.eventCount());
-    t.clear();
+    for (bool continuous : {false, true}) {
+        t.setContinuous(continuous);
+        t.record();
+        for (int i = 0; i < Pattern::kMaxEvents + 1; ++i) t.hit(24);
+        CHECK(t.isFull() && !t.isRecording() && t.eventCount() == Pattern::kMaxEvents);
+        t.record();
+        advance(t, t.loopFrames());
+        CHECK(t.isPlaying() && !t.isRecording());
+        t.toggleStep(0, 1);
+        CHECK(t.eventCount() == Pattern::kMaxEvents);
+        t.toggleStep(24, 0);
+        CHECK(!t.eventCount());
+        t.clear();
+    }
 }
 } // namespace
 
@@ -305,6 +417,8 @@ int main() {
     const float pulse[] = {0.25f, 0.125f};
     CHECK(mixer.setSample(24, pulse, 2, kRate));
     firstTakeAndOverdub(mixer);
+    recordToLoopEnd(mixer);
+    continuousRecording(mixer);
     boundaries(mixer);
     tempoAndClick(mixer);
     meterClicks(mixer);

@@ -79,6 +79,11 @@ private fun Sequencer(studio: Studio, loop: LoopSpec) {
     var selected by rememberSaveable { mutableIntStateOf(0) }
     val bar = selected.coerceIn(0, loop.bars - 1)
     val notes = remember(studio.pattern, loop) { stepMasks(studio.pattern, loop) }
+    // Keep an imported or recorded part editable even on a small pad layout.
+    val rows = remember(studio.count, notes) {
+        val used = notes.fold(0) { all, mask -> all or mask }
+        names.indices.filter { it < studio.count || used and (1 shl it) != 0 }
+    }
     val head = remember(studio, loop) {
         derivedStateOf {
             val total = loop.totalSteps
@@ -128,7 +133,8 @@ private fun Sequencer(studio: Studio, loop: LoopSpec) {
                 }
             }
             LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
-                items(studio.count) { pad ->
+                items(rows.size, key = { rows[it] }) { row ->
+                    val pad = rows[row]
                     val accent = trackColor(pad)
                     val name = names[pad]
                     Row(Modifier.height(height)) {

@@ -71,12 +71,8 @@ void Transport::trigger(int pad) noexcept {
 
 void Transport::hit(int pad) noexcept {
     if (!validPad(pad)) return;
-    if (armed_) {
-        armed_ = false;
+    if (recording_ && !isFull()) {
         playing_ = true;
-        recordLeft_ = loop_;
-    }
-    if (recordLeft_ > 0 && !isFull()) {
         // Consume previously recorded notes at this exact position first.
         // Insert behind the cursor so the live hit doesn't double-trigger.
         playDue();
@@ -87,7 +83,7 @@ void Transport::hit(int pad) noexcept {
                            events.begin() + pattern_.count + 1);
         events[nextHit_++] = {tick, pad};
         ++pattern_.count;
-        if (isFull()) recordLeft_ = 0;
+        if (isFull()) recording_ = false;
     }
     trigger(pad);
 }
@@ -129,39 +125,26 @@ void Transport::toggleStep(int pad, int step) noexcept {
     std::move_backward(at, end, end + 1);
     *at = {tick, pad};
     ++pattern_.count;
-    if (isFull()) {
-        armed_ = false;
-        recordLeft_ = 0;
-    }
+    if (isFull()) recording_ = false;
 }
 
 void Transport::play() noexcept {
-    armed_ = false;
-    recordLeft_ = 0;
+    recording_ = false;
     playing_ = true;
 }
 
 void Transport::stop() noexcept {
     playing_ = false;
-    armed_ = false;
-    position_ = recordLeft_ = 0;
+    recording_ = false;
+    position_ = 0;
     nextHit_ = nextBeat_ = clickLeft_ = 0;
     flashes_ = 0;
     mixer_.reset();
 }
 
 void Transport::record() noexcept {
-    if (isRecording()) {
-        armed_ = false;
-        recordLeft_ = 0;
-    } else if (!isFull()) {
-        if (!playing_ && pattern_.count == 0) {
-            armed_ = true;
-        } else {
-            playing_ = true;
-            recordLeft_ = loop_;
-        }
-    }
+    recording_ = !recording_ && !isFull();
+    if (recording_ && pattern_.count > 0) playing_ = true;
 }
 
 void Transport::clear() noexcept {
@@ -227,11 +210,10 @@ void Transport::render(float* output, int frameCount) noexcept {
         if (clickLeft_) addClick(output, frames);
         output += frames * 2;
         frameCount -= frames;
-        const int64_t elapsed = frames * step_;
-        position_ += elapsed;
-        recordLeft_ = std::max<int64_t>(0, recordLeft_ - elapsed);
+        position_ += frames * step_;
         if (position_ >= loop_) {
             position_ -= loop_;
+            if (!continuous_) recording_ = false;
             nextHit_ = nextBeat_ = 0;
             // Keep the mixer running so cymbals and other tails cross the seam.
         }

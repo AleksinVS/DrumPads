@@ -52,16 +52,16 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() { studio.dispose(); super.onDestroy() }
 }
 
-private val bg = Color(0xFF111315)
-private val surface = Color(0xFF25282B)
-private val ink = Color(0xFFF4F4EF)
-private val muted = Color(0xFFB3B7BF)
-private val accent = Color(0xFFFF865C)
+internal val bg = Color(0xFF111315)
+internal val surface = Color(0xFF25282B)
+internal val ink = Color(0xFFF4F4EF)
+internal val muted = Color(0xFFB3B7BF)
+internal val accent = Color(0xFFFF865C)
 private val recordRed = Color(0xFFFF626B)
-private val mint = Color(0xFF8CD4C2)
-private val rounded = RoundedCornerShape(14.dp)
-private val tabs = listOf("Пэды", "Шаги", "Микшер")
-private enum class Panel { Count, Kit, Tempo, Menu, Erase }
+internal val mint = Color(0xFF8CD4C2)
+internal val rounded = RoundedCornerShape(14.dp)
+private val tabs = listOf("Пэды", "Шаги", "Композиция", "Микшер")
+private enum class Panel { Count, Kit, Tempo, Menu, Erase, Templates, Library, Save, SaveTrack, Projects }
 
 @Composable
 private fun Workstation(s: Studio) {
@@ -74,7 +74,20 @@ private fun Workstation(s: Studio) {
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
         if (uri != null) s.export(uri)
     }
-    BackHandler(enabled = page != 0 && panel == null) { page = 0 }
+    val book = s.book
+    fun navigate(next: Int) {
+        if (next == page) return
+        if (next == 2) {
+            if (s.recording) {
+                book.notice("Сначала завершите запись")
+                return
+            }
+            s.command(Cmd.Stop)
+        }
+        if (page == 2) book.audio.stop()
+        page = next
+    }
+    BackHandler(enabled = page != 0 && panel == null) { navigate(0) }
     LaunchedEffect(s.ready) {
         while (s.ready) {
             s.tick()
@@ -86,7 +99,7 @@ private fun Workstation(s: Studio) {
         Surface(color = bg, contentColor = ink, modifier = Modifier.fillMaxSize()) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val wide = maxWidth >= 600.dp && maxHeight < 540.dp
-                val showTitle = maxWidth >= 364.dp && (!wide || maxWidth >= 720.dp)
+                val showTitle = maxWidth >= 364.dp && (!wide || maxWidth >= 800.dp)
                 val side = if (maxWidth < 360.dp || wide) 12.dp else 16.dp
                 Column(Modifier.fillMaxSize().padding(horizontal = side)) {
                     Row(Modifier.fillMaxWidth().height(if (wide) 55.dp else 64.dp),
@@ -97,7 +110,7 @@ private fun Workstation(s: Studio) {
                                 letterSpacing = (-0.7).sp, maxLines = 1)
                         }
                         Spacer(Modifier.weight(1f))
-                        if (wide) Pages(page, { page = it }, Modifier.width(240.dp))
+                        if (wide) Pages(page, ::navigate, Modifier.width(314.dp))
                         Chip("Набор звуков, " + kits[s.kit], { panel = Panel.Kit }) {
                             Text(kits[s.kit], fontWeight = FontWeight.Medium, fontSize = 15.sp)
                             Icon(Icons.Default.ArrowDropDown, null, Modifier.size(19.dp))
@@ -111,10 +124,26 @@ private fun Workstation(s: Studio) {
                             Icon(Icons.Default.MoreVert, "Меню проекта")
                         }
                     }
+                    val linked = book.editBeat
+                    if (linked != null && page != 2) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(linked.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, color = mint)
+                            TextButton({
+                                s.tick()
+                                if (s.pattern.isNotEmpty()) {
+                                    book.update(book.song.withBeat(s.snapshot(linked.title, linked.id)))
+                                    book.editing = null
+                                    navigate(2)
+                                }
+                            }, enabled = s.ready && !s.recording && s.pattern.isNotEmpty()) { Text("Обновить клипы") }
+                            IconButton({ book.editing = null }) { Icon(Icons.Default.Close, "Отвязать луп") }
+                        }
+                    }
                     Box(Modifier.fillMaxWidth().weight(1f)) {
                         when (page) {
                             0 -> Pads(s)
                             1 -> Steps(s)
+                            2 -> if (book.loaded) Arrangement(s) { navigate(1) } else Text("Открываю проект…")
                             else -> MixerPanel(s) {
                                 target = it
                                 load.launch(arrayOf("audio/*", "application/octet-stream"))
@@ -128,9 +157,9 @@ private fun Workstation(s: Studio) {
                             }
                         }
                     }
-                    Controls(s, wide, { panel = Panel.Tempo }, { panel = Panel.Erase })
+                    if (page != 2) Controls(s, wide, { panel = Panel.Tempo }, { panel = Panel.Erase })
                     if (!wide) {
-                        Pages(page, { page = it }, Modifier.fillMaxWidth())
+                        Pages(page, ::navigate, Modifier.fillMaxWidth())
                         Spacer(Modifier.height(10.dp))
                     }
                 }
@@ -160,14 +189,32 @@ private fun Workstation(s: Studio) {
                     if (s.custom.isNotEmpty()) Note("Собственные сэмплы остаются на своих пэдах при смене набора.")
                 }
                 Panel.Tempo -> LoopSettings(s, close)
+                Panel.Templates, Panel.Library -> Library(s, false, panel == Panel.Templates, close) {
+                    close()
+                    navigate(1)
+                }
+                Panel.Save -> SaveBeat(s, close)
+                Panel.SaveTrack -> SaveTrack(s, true, close)
+                Panel.Projects -> Projects(book) { close(); navigate(2) }
                 Panel.Menu -> Sheet("Текущий луп", close) {
                     Text("${hitCount(s.pattern.size)}  ·  ${s.bpm} BPM  ·  ${s.loop.bars} такт.  ·  ${s.loop.signature}", color = mint)
+                    val available = s.ready && !s.recording && book.loaded
+                    Choice("Шаблоны ритмов", true, Modifier.fillMaxWidth(), available) { panel = Panel.Templates }
+                    Choice("Сохранить как паттерн", false, Modifier.fillMaxWidth(), available && s.pattern.isNotEmpty()) {
+                        panel = Panel.Save
+                    }
+                    Choice("Библиотека паттернов", false, Modifier.fillMaxWidth(), available) { panel = Panel.Library }
+                    Choice("Сохранить трек", false, Modifier.fillMaxWidth(), available && s.pattern.isNotEmpty()) {
+                        panel = Panel.SaveTrack
+                    }
+                    Choice("Мои треки и проекты", false, Modifier.fillMaxWidth(), available) { panel = Panel.Projects }
+                    if (s.recording) Note("Завершите запись, чтобы открыть библиотеку.")
                     Choice("Сохранить WAV", false, Modifier.fillMaxWidth(), s.pattern.isNotEmpty() && s.ready) {
                         close()
                         export.launch("DrumPads-${kits[s.kit]}-${s.bpm}.wav")
                     }
                     Choice("Очистить луп", false, Modifier.fillMaxWidth(), s.pattern.isNotEmpty()) { panel = Panel.Erase }
-                    Note("Нажмите запись и сыграйте первый удар. Через один круг луп начнёт повторяться. Нажмите запись снова, чтобы наложить партию.")
+                    Note("Нажмите BPM, чтобы выбрать режим записи. Повторное нажатие красной кнопки включает или выключает запись без остановки лупа.")
                     HorizontalLine()
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween) {
@@ -236,18 +283,20 @@ private fun Pages(page: Int, update: (Int) -> Unit, modifier: Modifier) {
     Row(modifier.clip(rounded).background(surface).padding(4.dp)) {
         tabs.forEachIndexed { i, label ->
             val active = page == i
-            Box(Modifier.weight(1f).height(38.dp).clip(RoundedCornerShape(11.dp))
+            val weight = when (i) { 2 -> 1.8f; 3 -> 1.22f; else -> 1f }
+            Box(Modifier.weight(weight).height(38.dp).clip(RoundedCornerShape(11.dp))
                 .background(if (active) Color(0xFF44484B) else Color.Transparent)
                 .semantics { selected = active }.clickable(role = Role.Tab) { update(i) },
                 contentAlignment = Alignment.Center) {
-                Text(label, color = if (active) ink else muted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(label, color = if (active) ink else muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
 }
 
 @Composable
-private fun NumberRow(label: String, value: Int, range: IntRange, update: (Int) -> Unit) {
+internal fun NumberRow(label: String, value: Int, range: IntRange, update: (Int) -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), fontSize = 15.sp)
         Choice("−", false, Modifier.width(46.dp).semantics { contentDescription = "Уменьшить — $label" },
@@ -274,6 +323,7 @@ private fun LoopSettings(s: Studio, close: () -> Unit) {
     var top by rememberSaveable { mutableIntStateOf(s.loop.numerator) }
     var bottom by rememberSaveable { mutableIntStateOf(s.loop.denominator) }
     var click by rememberSaveable { mutableStateOf(s.click) }
+    var continuous by rememberSaveable { mutableStateOf(s.continuous) }
     var confirm by remember { mutableStateOf(false) }
     val spec = LoopSpec(bars, top, bottom)
     val trim = spec.trimmedCount(s.pattern)
@@ -282,6 +332,7 @@ private fun LoopSettings(s: Studio, close: () -> Unit) {
         if (!s.changeLoop(spec, trim)) return
         if (bpm != s.bpm) s.tempo(bpm)
         if (click != s.click) s.toggleClick()
+        s.recordingMode(continuous)
         close()
     }
     if (confirm && trim > 0) {
@@ -294,7 +345,19 @@ private fun LoopSettings(s: Studio, close: () -> Unit) {
         }
         return
     }
-    Sheet("Темп и размер", close) {
+    Sheet("Темп, размер и запись", close, footer = {
+        Choice("Применить", true, Modifier.fillMaxWidth(), canApply) {
+            if (trim > 0) confirm = true else applyChanges()
+        }
+    }) {
+        Text("Режим записи", fontWeight = FontWeight.SemiBold)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Choice("До конца лупа", !continuous, Modifier.weight(1f)) { continuous = false }
+            Choice("Непрерывно", continuous, Modifier.weight(1f)) { continuous = true }
+        }
+        Note(if (continuous) "Каждый круг добавляет удары. Чтобы завершить запись, нажмите красную кнопку ещё раз."
+             else "Запись выключится после последнего такта. Луп продолжит играть.")
+        HorizontalLine()
         NumberRow("Темп, BPM", bpm, 50..220) { bpm = it }
         Slider(bpm.toFloat(), { bpm = it.roundToInt() }, valueRange = 50f..220f,
             modifier = Modifier.semantics { contentDescription = "Темп в четвертях в минуту" })
@@ -333,9 +396,6 @@ private fun LoopSettings(s: Studio, close: () -> Unit) {
         Text("${spec.bars} такт.  ·  ${spec.signature}  ·  $duration с", color = mint, fontSize = 15.sp)
         if (trim > 0) Note("При такой длине придётся удалить ${hitCount(trim)}. Потребуется подтверждение.")
         else if (spec != s.loop && s.playing) Note("При смене длины или размера воспроизведение остановится.")
-        Choice("Применить", true, Modifier.fillMaxWidth(), canApply) {
-            if (trim > 0) confirm = true else applyChanges()
-        }
     }
 }
 
@@ -367,7 +427,8 @@ private fun Controls(s: Studio, wide: Boolean, tempo: () -> Unit, erase: () -> U
             Text(when {
                 s.full -> "Лимит ударов"
                 s.armed -> "Жду первый удар"
-                s.recording -> "Запись"
+                s.recording -> if (s.continuous) "Запись · ∞" else "Запись до конца"
+                s.continuous -> "∞  ·  ${loop.bars} такт.  ·  ${loop.signature}"
                 else -> "${loop.bars} такт.  ·  ${loop.signature}"
             }, color = if (s.recording) recordRed else ink, fontSize = 14.sp)
             Icon(Icons.Default.ArrowDropDown, null, Modifier.size(18.dp), tint = muted)
@@ -414,27 +475,30 @@ private fun Controls(s: Studio, wide: Boolean, tempo: () -> Unit, erase: () -> U
 }
 
 @Composable
-private fun Sheet(title: String, close: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+internal fun Sheet(title: String, close: () -> Unit, footer: (@Composable () -> Unit)? = null,
+                   content: @Composable ColumnScope.() -> Unit) {
     Dialog(onDismissRequest = close) {
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Color(0xFF1B1E20))
-            .verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            .padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(title, Modifier.weight(1f), fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 IconButton(close) { Icon(Icons.Default.Close, "Закрыть") }
             }
-            content()
+            Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+            footer?.invoke()
         }
     }
 }
 
 @Composable
-private fun Note(text: String) = Text(text, color = muted, fontSize = 14.sp, lineHeight = 20.sp)
+internal fun Note(text: String) = Text(text, color = muted, fontSize = 14.sp, lineHeight = 20.sp)
 
 @Composable
-private fun HorizontalLine() = Divider(Modifier.padding(vertical = 6.dp), color = Color(0xFF404449))
+internal fun HorizontalLine() = Divider(Modifier.padding(vertical = 6.dp), color = Color(0xFF404449))
 
 @Composable
-private fun Choice(text: String, active: Boolean, modifier: Modifier, enabled: Boolean = true, action: () -> Unit) {
+internal fun Choice(text: String, active: Boolean, modifier: Modifier, enabled: Boolean = true, action: () -> Unit) {
     Box(modifier.heightIn(min = 48.dp).clip(rounded).background(if (active) accent else Color(0xFF303336))
         .semantics { selected = active }.clickable(enabled = enabled, role = Role.Button, onClick = action)
         .padding(vertical = 10.dp, horizontal = 4.dp), contentAlignment = Alignment.Center) {
@@ -483,7 +547,7 @@ private fun MixerPanel(s: Studio, load: (Int) -> Unit) {
 }
 
 @Composable
-private fun Fader(name: String, value: String, current: Float, range: ClosedFloatingPointRange<Float>, update: (Float) -> Unit) {
+internal fun Fader(name: String, value: String, current: Float, range: ClosedFloatingPointRange<Float>, update: (Float) -> Unit) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(value, color = accent)

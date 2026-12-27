@@ -60,6 +60,75 @@ class InstrumentTest {
     }
 
     @Test
+    fun overdubStopsAtLastBarAndRequiresAnotherRecordPress() {
+        val id = engine(true, longArrayOf(0), LoopSpec(2, 7, 8))
+        val status = IntArray(6)
+        fun send(op: Cmd, pad: Int = 0) {
+            assertTrue(Native.send(id, op.ordinal, pad, 0f, 0f, 0f))
+        }
+        val audio = FloatArray(4096)
+        fun render(frames: Int) {
+            for (i in 0 until frames step 2048) Native.render(id, audio, minOf(2048, frames - i))
+        }
+        try {
+            val frames = Native.start(id)
+            assertEquals(168000, frames)
+            render(frames - 400)
+            send(Cmd.Record)
+            send(Cmd.Hit, 1)
+            render(399)
+            val take = Native.poll(id, status)!!
+            assertEquals(2, take.size)
+            assertEquals(3, status[0])
+            render(2)
+            Native.poll(id, status)
+            assertEquals(1, status[0])
+            send(Cmd.Hit, 2)
+            render(frames * 2)
+            assertNull(Native.poll(id, status))
+            assertEquals(1, status[0])
+            send(Cmd.Record)
+            send(Cmd.Hit, 3)
+            render(1)
+            val added = Native.poll(id, status)!!
+            assertEquals(listOf(0, 3, 1), added.map { it.toInt() and 31 })
+            assertEquals(3, status[0])
+        } finally { Native.close(id) }
+    }
+
+    @Test
+    fun continuousRecordingOverdubsUntilStoppedOrModeChanges() {
+        val id = engine(true, longArrayOf(0), LoopSpec(1, 1, 16))
+        val block = FloatArray(12200)
+        val status = IntArray(6)
+        fun send(op: Cmd, value: Int = 0) {
+            assertTrue(Native.send(id, op.ordinal, value, 0f, 0f, 0f))
+        }
+        try {
+            send(Cmd.Continuous, 1)
+            assertEquals(6000, Native.start(id))
+            send(Cmd.Record)
+            repeat(3) { i ->
+                send(Cmd.Hit, i + 1)
+                Native.render(id, block, 6030)
+                assertEquals(i + 2, Native.poll(id, status)!!.size)
+                assertEquals(3, status[0])
+            }
+            send(Cmd.Record)
+            send(Cmd.Hit, 10)
+            Native.render(id, block, 6100)
+            assertNull(Native.poll(id, status))
+            assertEquals(1, status[0])
+            send(Cmd.Record)
+            send(Cmd.Hit, 4)
+            send(Cmd.Continuous, 0)
+            Native.render(id, block, 6000)
+            assertEquals(5, Native.poll(id, status)!!.size)
+            assertEquals(1, status[0])
+        } finally { Native.close(id) }
+    }
+
+    @Test
     fun importedSampleRendersInStereoAndRoundTripsLastPad() {
         val id = engine(true, longArrayOf(24))
         try {

@@ -16,12 +16,45 @@ struct Command {
     int op, arg;
     float a, b, c;
 };
-enum Action { Hit, Play, Stop, Record, Clear, Tempo, Loop, Click, Kit, Pad, Step };
+enum Action { Hit, Play, Stop, Record, Clear, Tempo, Loop, Click, Kit, Pad, Step, StopPreview, Continuous, LoadTemplate };
+
+struct TemplateSlot {
+    Pattern pattern;
+    int bpm, bars, numerator, denominator;
+    bool preview;
+};
 
 struct Processor {
-    explicit Processor(int rate) : mixer(rate), transport(rate, mixer) {}
+    explicit Processor(int rate) : mixer(rate), transport(rate, mixer), preview(rate, mixer) {}
     Mixer mixer;
     Transport transport;
+    // Both transports use the same voices and samples. Only one runs at a time.
+    // The preview has its own clock and notes; it never receives the click command.
+    Transport preview;
+
+    void setKit(int kit) noexcept {
+        transport.setKit(kit);
+        preview.setKit(kit);
+    }
+
+    void setPad(int index, float gain, float pan, float pitch) noexcept {
+        transport.setPad(index, gain, pan, pitch);
+        preview.setPad(index, gain, pan, pitch);
+    }
+
+    void stopPreview() noexcept {
+        if (preview.isPlaying()) preview.stop();
+    }
+
+    void load(const TemplateSlot& slot) noexcept {
+        if (slot.preview) transport.stop();
+        else stopPreview();
+        auto& player = slot.preview ? preview : transport;
+        player.setBpm(slot.bpm);
+        player.setLoop(slot.bars, slot.numerator, slot.denominator);
+        player.importPattern(slot.pattern); // Always rewinds, even for an identical meter.
+        if (slot.preview) player.play();
+    }
 };
 
 struct Renderer final : AudioStreamDataCallback, AudioStreamErrorCallback {
@@ -32,6 +65,13 @@ struct Renderer final : AudioStreamDataCallback, AudioStreamErrorCallback {
     std::atomic<unsigned> head{0}, tail{0};
     std::atomic<int> flags{0}, position{0}, flashes{0};
     std::atomic<bool> disconnected{false};
+
+    // The command queue publishes filled slots in FIFO order. Only the producer
+    // updates templateHead. Release a slot after the audio thread copies its hits.
+    static constexpr int slotCount = 4;
+    TemplateSlot templates[slotCount];
+    int templateHead = 0;
+    std::atomic<int> templateTail{0};
 
     // Each side owns a pattern slot. The third is a mailbox for the most
     // recent complete snapshot, so the callback never waits on the UI.
@@ -58,19 +98,27 @@ struct Renderer final : AudioStreamDataCallback, AudioStreamErrorCallback {
             const auto &cmd = queue[i];
             switch (cmd.op) {
                 case Hit: transport.hit(cmd.arg); break;
-                case Play: transport.play(); break;
-                case Stop: transport.stop(); break;
-                case Record: transport.record(); break;
-                case Clear: transport.clear(); publishedCount = -1; break;
+                case Play: processor->stopPreview(); transport.play(); break;
+                case Stop: processor->stopPreview(); transport.stop(); break;
+                case Record: processor->stopPreview(); transport.record(); break;
+                case Clear: processor->stopPreview(); transport.clear(); publishedCount = -1; break;
                 case Tempo: transport.setBpm(cmd.arg); break;
                 case Loop:
+                    processor->stopPreview();
                     transport.setLoop(cmd.arg, static_cast<int>(cmd.a), static_cast<int>(cmd.b));
                     publishedCount = -1;
                     break;
                 case Click: transport.setMetronome(cmd.arg != 0); break;
-                case Kit: transport.setKit(cmd.arg); break;
-                case Pad: transport.setPad(cmd.arg, cmd.a, cmd.b, cmd.c); break;
+                case Kit: processor->setKit(cmd.arg); break;
+                case Pad: processor->setPad(cmd.arg, cmd.a, cmd.b, cmd.c); break;
                 case Step: transport.toggleStep(cmd.arg, static_cast<int>(cmd.a)); publishedCount = -1; break;
+                case StopPreview: processor->stopPreview(); break;
+                case Continuous: transport.setContinuous(cmd.arg != 0); break;
+                case LoadTemplate:
+                    processor->load(templates[cmd.arg]);
+                    if (!templates[cmd.arg].preview) publishedCount = -1;
+                    templateTail.store((cmd.arg + 1) % slotCount, std::memory_order_release);
+                    break;
             }
             i = (i + 1) & mask;
         }
@@ -90,12 +138,15 @@ struct Renderer final : AudioStreamDataCallback, AudioStreamErrorCallback {
     DataCallbackResult onAudioReady(AudioStream*, void* data, int32_t frames) override {
         auto& transport = processor->transport;
         consume();
-        transport.render(static_cast<float*>(data), frames);
+        const bool previewing = processor->preview.isPlaying();
+        auto& player = previewing ? processor->preview : transport;
+        player.render(static_cast<float*>(data), frames);
+        // Never publish preview data as the editable/recorded session.
         publishPattern();
         position.store(static_cast<int>(transport.progress() * 100000));
         flags.store(transport.isPlaying() | (transport.isRecording() << 1) |
-                    (transport.isArmed() << 2) | (transport.isFull() << 3));
-        flashes.fetch_or(static_cast<int>(transport.takeFlashes()));
+                    (transport.isArmed() << 2) | (transport.isFull() << 3) | (previewing << 4));
+        flashes.fetch_or(static_cast<int>(player.takeFlashes()));
         return DataCallbackResult::Continue;
     }
     void onErrorAfterClose(AudioStream*, Result) override {
@@ -164,12 +215,12 @@ JNIEXPORT jlong JNICALL JNI_FN(create)(JNIEnv* env, jobject, jboolean offline,
     auto& player = audio.processor->transport;
     player.setBpm(bpm);
     player.setLoop(bars, numerator, denominator);
-    player.setKit(kit);
+    audio.processor->setKit(kit);
     player.setMetronome(click && !offline);
     std::array<float, Mixer::kPads * 3> levels{};
     env->GetFloatArrayRegion(params, 0, levels.size(), levels.data());
     for (int i = 0; i < Mixer::kPads; ++i) {
-        player.setPad(i, levels[3*i], levels[3*i+1], levels[3*i+2]);
+        audio.processor->setPad(i, levels[3*i], levels[3*i+1], levels[3*i+2]);
     }
     Pattern pattern;
     pattern.count = std::min(Pattern::kMaxEvents, static_cast<int>(env->GetArrayLength(notes)));
@@ -204,13 +255,48 @@ JNIEXPORT jint JNICALL JNI_FN(start)(JNIEnv*, jobject, jlong id) {
 JNIEXPORT void JNICALL JNI_FN(render)(JNIEnv* env, jobject, jlong id, jfloatArray output, jint frames) {
     auto* buffer = env->GetFloatArrayElements(output, nullptr);
     if (!buffer) return;
-    get(id)->audio->processor->transport.render(buffer, std::min(frames, env->GetArrayLength(output)/2));
+    get(id)->audio->onAudioReady(nullptr, buffer, std::min(frames, env->GetArrayLength(output)/2));
     env->ReleaseFloatArrayElements(output, buffer, 0);
 }
 
 JNIEXPORT jboolean JNICALL JNI_FN(send)(JNIEnv*, jobject, jlong id, jint op,
                                        jint arg, jfloat a, jfloat b, jfloat c) {
+    if (op < Hit || op > Continuous) return false; // LoadTemplate is internal.
     return get(id)->audio->push({op, arg, a, b, c});
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(template)(JNIEnv* env, jobject, jlong id, jint bpm,
+        jint bars, jint numerator, jint denominator, jlongArray notes, jboolean preview) {
+    if (!id || !notes || bpm < 50 || bpm > 220 || bars < 1 || bars > 32 ||
+        numerator < 1 || numerator > 16 ||
+        (denominator != 2 && denominator != 4 && denominator != 8 && denominator != 16)) return false;
+    const int count = env->GetArrayLength(notes);
+    if (count < 1 || count > Pattern::kMaxEvents) return false;
+
+    auto& audio = *get(id)->audio;
+    const int index = audio.templateHead;
+    const int next = (index + 1) % Renderer::slotCount;
+    if (next == audio.templateTail.load(std::memory_order_acquire)) return false;
+    auto& slot = audio.templates[index];
+    std::array<jlong, Pattern::kMaxEvents> data;
+    env->GetLongArrayRegion(notes, 0, count, data.data());
+    if (env->ExceptionCheck()) return false;
+    const uint32_t end = bars * numerator * (4 * Pattern::kTicksPerQuarter / denominator);
+    for (int i = 0; i < count; ++i) {
+        const auto tick = static_cast<uint64_t>(data[i]) >> 5;
+        const int pad = static_cast<int>(data[i] & 31);
+        if (tick >= end || pad >= Mixer::kPads || (i && tick < slot.pattern.events[i-1].tick)) return false;
+        slot.pattern.events[i] = {static_cast<uint32_t>(tick), pad};
+    }
+    slot.pattern.count = count;
+    slot.bpm = bpm;
+    slot.bars = bars;
+    slot.numerator = numerator;
+    slot.denominator = denominator;
+    slot.preview = preview;
+    if (!audio.push({LoadTemplate, index, 0, 0, 0})) return false;
+    audio.templateHead = next;
+    return true;
 }
 
 JNIEXPORT jlongArray JNICALL JNI_FN(poll)(JNIEnv* env, jobject, jlong id, jintArray status) {

@@ -275,8 +275,9 @@ bool hat(int index) noexcept { return index == closedHat || index == openHat; }
 
 } // namespace
 
-Mixer::Mixer(int sampleRate)
-    : rate_(std::clamp(sampleRate, 8000, 192000)), releaseFrames_(rate_ / 250) {
+Mixer::Mixer(int sampleRate, int tracks)
+    : rate_(std::clamp(sampleRate, 8000, 192000)), releaseFrames_(rate_ / 250),
+      tracks_(std::clamp(tracks, 1, kMaxTracks)) {
     for (int kit = 0; kit < kKits; ++kit)
         for (int pad = 0; pad < kPads; ++pad)
             bank_[kit][pad] = Drum(rate_, kit, pad).build(pad);
@@ -296,19 +297,23 @@ bool Mixer::setSample(int pad, const float* mono, int frames, int rate) {
             replacement[i] = std::clamp(mono[i], -1.f, 1.f);
         }
     }
-    for (auto& v : voices_) if (v.pad == pad) v = {};
+    for (auto& pool : tracks_)
+        for (auto& v : pool.voices) if (v.pad == pad) v = {};
     custom_[pad].swap(replacement);
     customRates_[pad] = rate;
     return true;
 }
 
-void Mixer::hit(int pad, int kit, float gain, float pan, float pitch) noexcept {
-    if (pad < 0 || pad >= kPads || kit < 0 || kit >= kKits || gain <= 0 ||
+void Mixer::hit(int pad, int kit, float gain, float pan, float pitch, int track) noexcept {
+    if (track < 0 || track >= static_cast<int>(tracks_.size()) ||
+        pad < 0 || pad >= kPads || kit < 0 || kit >= kKits || gain <= 0 ||
         !std::isfinite(gain) || !std::isfinite(pan) || !std::isfinite(pitch)) return;
 
+    auto& pool = tracks_[track];
+    pool.active = true;
     Voice* slot = nullptr;
-    Voice* oldest = &voices_.front();
-    for (auto& voice : voices_) {
+    Voice* oldest = &pool.voices.front();
+    for (auto& voice : pool.voices) {
         if (!voice.data) {
             if (!slot) slot = &voice;
         } else {
@@ -331,8 +336,17 @@ void Mixer::hit(int pad, int kit, float gain, float pan, float pitch) noexcept {
 
 void Mixer::render(float* out, int frames) noexcept {
     if (!out || frames <= 0) return;
+    if (renderTrack(0, out, frames)) limit(out, frames);
+    else std::fill_n(out, 2 * frames, 0.f);
+}
+
+bool Mixer::renderTrack(int track, float* out, int frames) noexcept {
+    if (!out || frames <= 0 || track < 0 || track >= static_cast<int>(tracks_.size())) return false;
+    auto& pool = tracks_[track];
+    if (!pool.active) return false;
+    pool.active = false;
     std::fill_n(out, 2 * frames, 0.f);
-    for (auto& v : voices_) {
+    for (auto& v : pool.voices) {
         if (!v.data) continue;
         for (int f = 0; f < frames; ++f) {
             const int i = static_cast<int>(v.position);
@@ -348,12 +362,17 @@ void Mixer::render(float* out, int frames) noexcept {
                 break;
             }
         }
+        if (v.data) pool.active = true;
     }
+    return true;
+}
+
+void Mixer::limit(float* out, int frames) noexcept {
     for (int i = 0; i < 2 * frames; ++i) out[i] = softLimit(out[i]);
 }
 
 void Mixer::reset() noexcept {
-    voices_.fill({});
+    for (auto& pool : tracks_) pool = {};
     serial_ = 0;
 }
 

@@ -36,6 +36,8 @@ public:
     // only hits at or beyond the new end. BPM always counts quarter notes.
     void setLoop(int bars, int numerator, int denominator) noexcept;
     void setMetronome(bool enabled) noexcept;
+    // The mode is sampled at each loop boundary. Changing it never starts a take.
+    void setContinuous(bool enabled) noexcept { continuous_ = enabled; }
 
     void hit(int pad) noexcept;
     // Toggle the nearest sixteenth-note cell, wrapping across the loop seam.
@@ -45,15 +47,15 @@ public:
     void stop() noexcept;
     // On an empty, stopped timeline the first hit starts the clock.
     // Otherwise overdub starts immediately, at zero if stopped. A second
-    // record command or one full cycle of elapsed beats ends the take.
+    // record command ends the take. By default the next loop boundary does too.
     void record() noexcept;
     void clear() noexcept;
     void render(float* interleavedStereo, int frameCount) noexcept;
 
     uint32_t takeFlashes() noexcept;
     bool isPlaying() const noexcept { return playing_; }
-    bool isRecording() const noexcept { return armed_ || recordLeft_ > 0; }
-    bool isArmed() const noexcept { return armed_; }
+    bool isRecording() const noexcept { return recording_; }
+    bool isArmed() const noexcept { return recording_ && !playing_; }
     bool isFull() const noexcept { return pattern_.count >= Pattern::kMaxEvents; }
     float progress() const noexcept;
     int eventCount() const noexcept { return pattern_.count; }
@@ -80,7 +82,8 @@ private:
     int kit_ = 0;
     uint32_t flashes_ = 0;
     bool playing_ = false;
-    bool armed_ = false;
+    bool recording_ = false;
+    bool continuous_ = false;
     bool metronome_ = false;
 
     // Rational musical clock. One tick = 60 * sampleRate units, and one
@@ -92,7 +95,6 @@ private:
     int64_t unitsPerBeat_;
     int64_t loop_;
     int64_t position_ = 0;
-    int64_t recordLeft_ = 0;
     int nextHit_ = 0;
     int nextBeat_ = 0;
 

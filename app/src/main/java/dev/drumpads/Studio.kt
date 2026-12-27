@@ -20,7 +20,7 @@ internal val kits = listOf("Studio", "Pulse", "Dust")
 internal data class Level(val gain: Float = 1f, val pan: Float = 0f, val pitch: Float = 0f)
 
 // The action order is shared with AudioEngine.cpp.
-internal enum class Cmd { Hit, Play, Stop, Record, Clear, Tempo, Loop, Click, Kit, Pad, Step }
+internal enum class Cmd { Hit, Play, Stop, Record, Clear, Tempo, Loop, Click, Kit, Pad, Step, StopPreview, Continuous }
 
 internal object Native {
     init { System.loadLibrary("drumpads") }
@@ -30,14 +30,19 @@ internal object Native {
     external fun start(id: Long): Int
     external fun render(id: Long, output: FloatArray, frames: Int)
     external fun send(id: Long, op: Int, arg: Int, a: Float, b: Float, c: Float): Boolean
+    external fun template(id: Long, bpm: Int, bars: Int, numerator: Int, denominator: Int,
+                          notes: LongArray, preview: Boolean): Boolean
     external fun poll(id: Long, status: IntArray): LongArray?
     external fun close(id: Long): LongArray
 }
 
 internal class Studio(private val context: Context) {
+    val book = SongBook(context)
+    var preview by mutableStateOf<BeatTemplate?>(null)
+        private set
     private val prefs = context.getSharedPreferences("studio", Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor()
+    private companion object { val worker = Executors.newSingleThreadExecutor() }
     private var workerHandle = 0L // Worker owns lifetime. Main thread borrows only while ready.
     private var handle = 0L
     private var generation = 0
@@ -69,6 +74,8 @@ internal class Studio(private val context: Context) {
     ))
         private set
     var click by mutableStateOf(prefs.getBoolean("click", false))
+        private set
+    var continuous by mutableStateOf(prefs.getBoolean("continuous", false))
         private set
     val levels = names.indices.map {
         Level(prefs.getFloat("g$it", 1f), prefs.getFloat("p$it", 0f), prefs.getFloat("t$it", 0f))
@@ -123,6 +130,52 @@ internal class Studio(private val context: Context) {
         prefs.edit().putInt("count", count).apply()
     }
 
+    fun listen(beat: BeatTemplate?) = listen(beat, kit)
+
+    fun listen(beat: BeatTemplate?, soundKit: Int) {
+        if (beat == null) {
+            if (preview != null) {
+                command(Cmd.StopPreview)
+                command(Cmd.Kit, kit)
+            }
+            preview = null
+            return
+        }
+        book.audio.stop()
+        command(Cmd.Kit, soundKit)
+        if (sendBeat(beat, true)) preview = beat else command(Cmd.Kit, kit)
+    }
+
+    private fun sendBeat(beat: BeatTemplate, audition: Boolean): Boolean {
+        tick()
+        if (!ready || recording) return false
+        val spec = beat.loop
+        if (Native.template(handle, beat.bpm, spec.bars, spec.numerator, spec.denominator, beat.notes, audition)) {
+            return true
+        }
+        notifyUser("Не удалось загрузить ритм. Повторите ещё раз.")
+        return false
+    }
+
+    fun useBeat(beat: BeatTemplate, linked: Beat? = null): Boolean {
+        if (!sendBeat(beat, false)) return false
+        preview = null
+        book.audio.stop()
+        book.editing = linked?.id
+        if (linked != null && kit != linked.kit) chooseKit(linked.kit)
+        loop = beat.loop
+        pattern = beat.notes
+        bpm = beat.bpm
+        flags = 0
+        progress = 0f
+        main.removeCallbacks(autosave)
+        autosave.run()
+        saveSettings()
+        return true
+    }
+
+    fun snapshot(title: String, id: String = newId()) = Beat(title, loop, pattern, bpm, kit, id)
+
     fun chooseKit(value: Int) {
         kit = value
         command(Cmd.Kit, value)
@@ -156,6 +209,16 @@ internal class Studio(private val context: Context) {
         click = !click
         command(Cmd.Click, if (click) 1 else 0)
         prefs.edit().putBoolean("click", click).apply()
+    }
+
+    fun recordingMode(enabled: Boolean) {
+        if (enabled == continuous || !ready) return
+        if (!Native.send(handle, Cmd.Continuous.ordinal, if (enabled) 1 else 0, 0f, 0f, 0f)) {
+            notifyUser("Не удалось сменить режим записи. Повторите ещё раз.")
+            return
+        }
+        continuous = enabled
+        prefs.edit().putBoolean("continuous", enabled).apply()
     }
 
     fun mix(pad: Int, value: Level) {
@@ -198,8 +261,10 @@ internal class Studio(private val context: Context) {
         }
     }
 
-    private data class Setup(val bpm: Int, val loop: LoopSpec, val kit: Int, val click: Boolean, val levels: FloatArray)
-    private fun setup() = Setup(bpm, loop, kit, click, levels.flatMap { listOf(it.gain, it.pan, it.pitch) }.toFloatArray())
+    private data class Setup(val bpm: Int, val loop: LoopSpec, val kit: Int, val click: Boolean,
+                             val continuous: Boolean, val levels: FloatArray)
+    private fun setup() = Setup(bpm, loop, kit, click, continuous,
+        levels.flatMap { listOf(it.gain, it.pan, it.pitch) }.toFloatArray())
     private fun sampleFile(pad: Int) = AtomicFile(File(context.filesDir, "pad-$pad.wav"))
 
     private fun open(config: Setup, offline: Boolean, loaded: MutableSet<Int>): Long {
@@ -210,6 +275,9 @@ internal class Studio(private val context: Context) {
             config.kit, config.click, config.levels, notes)
         if (id == 0L) throw IOException("Не удалось открыть аудиовыход")
         try {
+            if (!offline && config.continuous) {
+                check(Native.send(id, Cmd.Continuous.ordinal, 1, 0f, 0f, 0f))
+            }
             for (i in names.indices) {
                 val file = sampleFile(i)
                 if (!file.baseFile.exists()) continue
@@ -256,6 +324,8 @@ internal class Studio(private val context: Context) {
     }
 
     fun pause() {
+        book.audio.stop()
+        preview = null
         main.removeCallbacks(autosave)
         midi.stop()
         resumed = false
@@ -275,7 +345,7 @@ internal class Studio(private val context: Context) {
         }
     }
 
-    fun dispose() { worker.shutdown() }
+    fun dispose() { book.dispose() }
 
     fun restart() {
         pause()

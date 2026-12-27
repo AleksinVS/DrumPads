@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(drumpads LANGUAGES CXX)
+find_package(oboe REQUIRED CONFIG)
+add_library(drumpads SHARED AudioEngine.cpp Transport.cpp Mixer.cpp)
+target_compile_features(drumpads PRIVATE cxx_std_17)
+target_compile_options(drumpads PRIVATE -O2 -Wall -Wextra -Wpedantic)
+target_link_libraries(drumpads PRIVATE oboe::oboe)

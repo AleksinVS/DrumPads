@@ -1,0 +1,331 @@
+package dev.drumpads
+
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.util.AtomicFile
+import android.widget.Toast
+import androidx.compose.runtime.*
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.Executors
+
+internal val names = listOf(
+    "Kick", "Snare", "Closed Hat", "Open Hat", "Clap", "Low Tom", "Mid Tom", "High Tom",
+    "Rim", "Crash", "Ride", "Shaker", "Cowbell", "Clave", "Snap", "Tambourine", "Sub Kick",
+    "Stick", "Bell", "Bongo", "Conga", "Wood", "Cabasa", "Zap", "Splash"
+)
+internal val kits = listOf("Studio", "Pulse", "Dust")
+internal data class Level(val gain: Float = 1f, val pan: Float = 0f, val pitch: Float = 0f)
+
+// The action order is shared with AudioEngine.cpp.
+internal enum class Cmd { Hit, Play, Stop, Record, Clear, Tempo, Bars, Click, Kit, Pad, Step }
+
+internal object Native {
+    init { System.loadLibrary("drumpads") }
+    external fun create(offline: Boolean, bpm: Int, bars: Int, kit: Int, click: Boolean,
+                        params: FloatArray, notes: IntArray): Long
+    external fun sample(id: Long, pad: Int, rate: Int, data: FloatArray): Boolean
+    external fun start(id: Long): Int
+    external fun render(id: Long, output: FloatArray, frames: Int)
+    external fun send(id: Long, op: Int, arg: Int, a: Float, b: Float, c: Float): Boolean
+    external fun poll(id: Long, status: IntArray): IntArray?
+    external fun close(id: Long): IntArray
+}
+
+internal class Studio(private val context: Context) {
+    private val prefs = context.getSharedPreferences("studio", Context.MODE_PRIVATE)
+    private val main = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor()
+    private var workerHandle = 0L // Worker owns lifetime. Main thread borrows only while ready.
+    private var handle = 0L
+    private var generation = 0
+    private var resumed = false
+    private val status = IntArray(6)
+    private val autosave = Runnable {
+        val snapshot = pattern
+        worker.execute { saveLoop(snapshot) }
+    }
+
+    private fun saveLoop(snapshot: IntArray) {
+        prefs.edit().putString("notes", snapshot.joinToString(",")).commit()
+    }
+
+    var count by mutableIntStateOf(prefs.getInt("count", 12).coerceIn(1, names.size))
+        private set
+    var kit by mutableIntStateOf(prefs.getInt("kit", 0).coerceIn(kits.indices))
+        private set
+    var bpm by mutableIntStateOf(prefs.getInt("bpm", 120).coerceIn(50, 220))
+        private set
+    var bars by mutableIntStateOf(prefs.getInt("bars", 2))
+        private set
+    var click by mutableStateOf(prefs.getBoolean("click", false))
+        private set
+    val levels = names.indices.map {
+        Level(prefs.getFloat("g$it", 1f), prefs.getFloat("p$it", 0f), prefs.getFloat("t$it", 0f))
+    }.toMutableStateList()
+    var custom by mutableStateOf(emptySet<Int>())
+        private set
+    var pattern by mutableStateOf(IntArray(0))
+        private set
+    var progress by mutableFloatStateOf(0f)
+        private set
+    var ready by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+    var sampleRate by mutableIntStateOf(0)
+        private set
+    var bufferFrames by mutableIntStateOf(0)
+        private set
+    var fast by mutableStateOf(false)
+        private set
+    private var flags by mutableIntStateOf(0)
+    val playing get() = flags and 1 != 0
+    val recording get() = flags and 2 != 0
+    val armed get() = flags and 4 != 0
+    val full get() = flags and 8 != 0
+    var flash: ((Int) -> Unit)? = null
+    var midiEnabled by mutableStateOf(prefs.getBoolean("midi", false))
+        private set
+    var midiStatus by mutableStateOf("")
+        private set
+    private val midi = MidiInput(context, { pad ->
+        if (ready && pad in names.indices) {
+            command(Cmd.Hit, pad)
+            flash?.invoke(pad)
+        }
+    }, { midiStatus = it })
+
+    fun enableMidi(value: Boolean) {
+        midiEnabled = value
+        prefs.edit().putBoolean("midi", value).apply()
+        if (value && ready) midi.start() else midi.stop()
+    }
+
+    fun command(op: Cmd, arg: Int = 0, a: Float = 0f, b: Float = 0f, c: Float = 0f) {
+        if (handle != 0L && !Native.send(handle, op.ordinal, arg, a, b, c)) {
+            notifyUser("Слишком много одновременных команд")
+        }
+    }
+
+    fun resize(value: Int) {
+        count = value.coerceIn(1, names.size)
+        prefs.edit().putInt("count", count).apply()
+    }
+
+    fun chooseKit(value: Int) {
+        kit = value
+        command(Cmd.Kit, value)
+        prefs.edit().putInt("kit", value).apply()
+    }
+
+    fun tempo(value: Int) {
+        bpm = value.coerceIn(50, 220)
+        command(Cmd.Tempo, bpm)
+    }
+
+    fun length(value: Int) {
+        if (pattern.isNotEmpty() || recording) return
+        bars = value
+        command(Cmd.Bars, bars)
+        prefs.edit().putInt("bars", value).apply()
+    }
+
+    fun toggleClick() {
+        click = !click
+        command(Cmd.Click, if (click) 1 else 0)
+        prefs.edit().putBoolean("click", click).apply()
+    }
+
+    fun mix(pad: Int, value: Level) {
+        levels[pad] = value
+        command(Cmd.Pad, pad, value.gain, value.pan, value.pitch)
+    }
+
+    fun saveSettings() {
+        val edit = prefs.edit().putInt("bpm", bpm)
+        levels.forEachIndexed { i, v ->
+            edit.putFloat("g$i", v.gain).putFloat("p$i", v.pan).putFloat("t$i", v.pitch)
+        }
+        edit.apply()
+    }
+
+    fun tick() {
+        if (handle == 0L) return
+        Native.poll(handle, status)?.let { notes ->
+            if (!notes.contentEquals(pattern)) {
+                pattern = notes
+                // Batch rapid edits without waiting for activity teardown. File
+                // writes share the stream worker and never enter the callback.
+                main.removeCallbacks(autosave)
+                main.postDelayed(autosave, 250L)
+            }
+        }
+        if (status[3] != 0) {
+            restart()
+            return
+        }
+        flags = status[0]
+        progress = status[1] / 100000f
+        bufferFrames = status[4]
+        fast = status[5] != 0
+        var hits = status[2]
+        while (hits != 0) {
+            val pad = Integer.numberOfTrailingZeros(hits)
+            flash?.invoke(pad)
+            hits = hits and (hits - 1)
+        }
+    }
+
+    private data class Setup(val bpm: Int, val bars: Int, val kit: Int, val click: Boolean, val levels: FloatArray)
+    private fun setup() = Setup(bpm, bars, kit, click, levels.flatMap { listOf(it.gain, it.pan, it.pitch) }.toFloatArray())
+    private fun sampleFile(pad: Int) = AtomicFile(File(context.filesDir, "pad-$pad.wav"))
+
+    private fun open(config: Setup, offline: Boolean, loaded: MutableSet<Int>): Long {
+        val notes = prefs.getString("notes", "").orEmpty().split(',').mapNotNull { it.toIntOrNull() }.toIntArray()
+        val id = Native.create(offline, config.bpm, config.bars, config.kit, config.click, config.levels, notes)
+        if (id == 0L) throw IOException("Не удалось открыть аудиовыход")
+        try {
+            for (i in names.indices) {
+                val file = sampleFile(i)
+                if (!file.baseFile.exists()) continue
+                val sample = file.openRead().buffered().use { Wave.read(it) }
+                if (Native.sample(id, i, sample.rate, sample.mono)) loaded.add(i)
+            }
+            return id
+        } catch (e: Exception) {
+            Native.close(id)
+            throw e
+        }
+    }
+
+    // Open, stop, offline export and file operations are serialized. An older
+    // opening cannot publish a stale pointer after pause/resume or a route change.
+    fun resume() {
+        resumed = true
+        val token = ++generation
+        val config = setup()
+        error = null
+        worker.execute {
+            try {
+                val loaded = mutableSetOf<Int>()
+                workerHandle = open(config, false, loaded)
+                val id = workerHandle
+                val rate = Native.start(id)
+                if (rate == 0) throw IOException("Не удалось запустить аудиопоток")
+                main.post {
+                    if (token == generation) {
+                        custom = loaded
+                        sampleRate = rate
+                        handle = id
+                        ready = true
+                        if (midiEnabled) midi.start()
+                        tick()
+                    }
+                }
+            } catch (e: Exception) {
+                if (workerHandle != 0L) Native.close(workerHandle)
+                workerHandle = 0L
+                main.post { if (token == generation) error = e.message ?: "Ошибка звука" }
+            }
+        }
+    }
+
+    fun pause() {
+        main.removeCallbacks(autosave)
+        midi.stop()
+        resumed = false
+        ++generation
+        handle = 0L
+        ready = false
+        flags = 0
+        progress = 0f
+        saveSettings()
+        worker.execute {
+            if (workerHandle != 0L) {
+                val notes = Native.close(workerHandle)
+                workerHandle = 0L
+                saveLoop(notes)
+            }
+        }
+    }
+
+    fun dispose() { worker.shutdown() }
+
+    fun restart() {
+        pause()
+        resume()
+    }
+
+    private fun notifyUser(message: String) {
+        main.post { Toast.makeText(context, message, Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun withFiles(task: () -> Unit) {
+        val reopen = resumed
+        if (reopen) pause()
+        worker.execute {
+            try {
+                task()
+            } catch (e: Exception) {
+                notifyUser(e.message ?: "Ошибка работы с файлом")
+            }
+        }
+        if (reopen) resume()
+    }
+
+    fun loadSample(pad: Int, uri: Uri?) = withFiles {
+        val file = sampleFile(pad)
+        if (uri == null) {
+            file.delete()
+            return@withFiles
+        }
+        val temp = File.createTempFile("import", ".wav", context.cacheDir)
+        try {
+            temp.outputStream().use { out ->
+                val source = context.contentResolver.openInputStream(uri) ?: throw IOException("Нет доступа к WAV")
+                source.use { input ->
+                    val buffer = ByteArray(16384)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        if (total > 16 * 1024 * 1024) throw IOException("WAV больше 16 МБ")
+                        out.write(buffer, 0, n)
+                    }
+                }
+            }
+            temp.inputStream().buffered().use { Wave.read(it) }
+            val out = file.startWrite()
+            try {
+                temp.inputStream().use { it.copyTo(out) }
+                file.finishWrite(out)
+            } catch (e: Exception) {
+                file.failWrite(out)
+                throw e
+            }
+        } finally {
+            temp.delete()
+        }
+    }
+
+    fun export(uri: Uri) {
+        val config = setup()
+        withFiles {
+            val id = open(config, true, mutableSetOf())
+            try {
+                val frames = Native.start(id)
+                val output = context.contentResolver.openOutputStream(uri, "wt") ?: throw IOException("Нет доступа к файлу")
+                output.buffered().use {
+                    Wave.write(it, 48000, frames) { buffer, count -> Native.render(id, buffer, count) }
+                }
+                notifyUser("Луп сохранён в WAV")
+            } finally {
+                Native.close(id)
+            }
+        }
+    }
+}

@@ -1,0 +1,99 @@
+package dev.drumpads
+
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.View
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class InstrumentTest {
+    @Test
+    fun sevenPadsTriggerOncePerFingerBeforeRelease() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val hits = mutableListOf<Int>()
+            val grid = PadGrid(instrumentation.targetContext)
+            grid.count = 7
+            grid.onHit = { hits.add(it) }
+            val exact = View.MeasureSpec.EXACTLY
+            grid.measure(View.MeasureSpec.makeMeasureSpec(640, exact), View.MeasureSpec.makeMeasureSpec(800, exact))
+            grid.layout(0, 0, 640, 800)
+            val then = SystemClock.uptimeMillis()
+            fun event(action: Int, vararg indices: Int) {
+                val fingers = Array(indices.size) { i -> MotionEvent.PointerProperties().apply {
+                    id = i + 4
+                    toolType = MotionEvent.TOOL_TYPE_FINGER
+                } }
+                val coords = Array(indices.size) { i -> MotionEvent.PointerCoords().apply {
+                    val cell = grid.getChildAt(indices[i])
+                    x = (cell.left + cell.right) / 2f
+                    y = (cell.top + cell.bottom) / 2f
+                } }
+                val e = MotionEvent.obtain(then, SystemClock.uptimeMillis(), action, indices.size,
+                    fingers, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+                try { grid.dispatchTouchEvent(e) } finally { e.recycle() }
+            }
+            event(MotionEvent.ACTION_DOWN, 0)
+            assertEquals(listOf(0), hits)
+            event(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 0, 6)
+            assertEquals(listOf(0, 6), hits)
+            event(MotionEvent.ACTION_MOVE, 0, 6)
+            event(MotionEvent.ACTION_CANCEL, 0, 6)
+            grid.count = 1
+            grid.measure(View.MeasureSpec.makeMeasureSpec(640, exact), View.MeasureSpec.makeMeasureSpec(800, exact))
+            grid.layout(0, 0, 640, 800)
+            event(MotionEvent.ACTION_DOWN, 0)
+            event(MotionEvent.ACTION_UP, 0)
+            assertEquals(listOf(0, 6, 0), hits)
+        }
+    }
+
+    private fun engine(offline: Boolean, events: IntArray): Long {
+        val settings = FloatArray(25 * 3) { if (it % 3 == 0) 1f else 0f }
+        return Native.create(offline, 120, 1, 0, false, settings, events).also { assertNotEquals(0L, it) }
+    }
+
+    @Test
+    fun importedSampleRendersInStereoAndRoundTripsLastPad() {
+        val id = engine(true, intArrayOf(24))
+        try {
+            assertTrue(Native.sample(id, 24, 48000, FloatArray(480) { .5f }))
+            assertEquals(96000, Native.start(id))
+            val block = FloatArray(2048)
+            Native.render(id, block, 1024)
+            assertTrue(block.take(960).any { it > .01f })
+            assertTrue(block.drop(960).all { it == 0f })
+        } finally {
+            assertArrayEquals(intArrayOf(24), Native.close(id))
+        }
+    }
+
+    @Test
+    fun liveStreamConsumesFirstStrikeAndPublishesTheRecording() {
+        val id = engine(false, intArrayOf())
+        try {
+            assertTrue(Native.start(id) > 0)
+            assertTrue(Native.send(id, Cmd.Record.ordinal, 0, 0f, 0f, 0f))
+            assertTrue(Native.send(id, Cmd.Hit.ordinal, 6, 0f, 0f, 0f))
+            val status = IntArray(6)
+            val end = SystemClock.elapsedRealtime() + 8000
+            while (SystemClock.elapsedRealtime() < end) {
+                val notes = Native.poll(id, status)
+                if (notes != null && notes.isNotEmpty()) {
+                    assertArrayEquals(intArrayOf(6), notes)
+                    assertTrue(status[4] > 0)
+                    return
+                }
+                SystemClock.sleep(30)
+            }
+            fail("No recording published by Oboe")
+        } finally {
+            Native.close(id)
+        }
+    }
+}

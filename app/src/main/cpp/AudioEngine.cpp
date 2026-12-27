@@ -16,7 +16,7 @@ struct Command {
     int op, arg;
     float a, b, c;
 };
-enum Action { Hit, Play, Stop, Record, Clear, Tempo, Bars, Click, Kit, Pad, Step };
+enum Action { Hit, Play, Stop, Record, Clear, Tempo, Loop, Click, Kit, Pad, Step };
 
 struct Processor {
     explicit Processor(int rate) : mixer(rate), transport(rate, mixer) {}
@@ -63,7 +63,10 @@ struct Renderer final : AudioStreamDataCallback, AudioStreamErrorCallback {
                 case Record: transport.record(); break;
                 case Clear: transport.clear(); publishedCount = -1; break;
                 case Tempo: transport.setBpm(cmd.arg); break;
-                case Bars: transport.setBars(cmd.arg); break;
+                case Loop:
+                    transport.setLoop(cmd.arg, static_cast<int>(cmd.a), static_cast<int>(cmd.b));
+                    publishedCount = -1;
+                    break;
                 case Click: transport.setMetronome(cmd.arg != 0); break;
                 case Kit: transport.setKit(cmd.arg); break;
                 case Pad: transport.setPad(cmd.arg, cmd.a, cmd.b, cmd.c); break;
@@ -74,16 +77,21 @@ struct Renderer final : AudioStreamDataCallback, AudioStreamErrorCallback {
         tail.store(i, std::memory_order_release);
     }
 
-    DataCallbackResult onAudioReady(AudioStream*, void* data, int32_t frames) override {
+    void publishPattern() noexcept {
         auto& transport = processor->transport;
-        consume();
-        transport.render(static_cast<float*>(data), frames);
         const int count = transport.eventCount();
         if (publishedCount != count) {
             transport.exportPattern(snapshots[writer]);
             writer = mailbox.exchange(writer | dirty, std::memory_order_acq_rel) & ~dirty;
             publishedCount = count;
         }
+    }
+
+    DataCallbackResult onAudioReady(AudioStream*, void* data, int32_t frames) override {
+        auto& transport = processor->transport;
+        consume();
+        transport.render(static_cast<float*>(data), frames);
+        publishPattern();
         position.store(static_cast<int>(transport.progress() * 100000));
         flags.store(transport.isPlaying() | (transport.isRecording() << 1) |
                     (transport.isArmed() << 2) | (transport.isFull() << 3));
@@ -129,14 +137,15 @@ struct Engine {
 
 Engine* get(jlong id) { return reinterpret_cast<Engine*>(id); }
 
-jintArray encode(JNIEnv* env, const Pattern& pattern) {
-    std::array<jint, Pattern::kMaxEvents> data;
+// Keep the low five bits for the pad. Long loops need more than 27 tick bits.
+jlongArray encode(JNIEnv* env, const Pattern& pattern) {
+    std::array<jlong, Pattern::kMaxEvents> data;
     for (int i = 0; i < pattern.count; ++i) {
         const auto& e = pattern.events[i];
-        data[i] = static_cast<jint>((e.tick << 5) | static_cast<unsigned>(e.pad));
+        data[i] = (static_cast<jlong>(e.tick) << 5) | e.pad;
     }
-    auto result = env->NewIntArray(pattern.count);
-    if (result) env->SetIntArrayRegion(result, 0, pattern.count, data.data());
+    auto result = env->NewLongArray(pattern.count);
+    if (result) env->SetLongArrayRegion(result, 0, pattern.count, data.data());
     return result;
 }
 } // namespace
@@ -145,7 +154,8 @@ jintArray encode(JNIEnv* env, const Pattern& pattern) {
 extern "C" {
 
 JNIEXPORT jlong JNICALL JNI_FN(create)(JNIEnv* env, jobject, jboolean offline,
-        jint bpm, jint bars, jint kit, jboolean click, jfloatArray params, jintArray notes) {
+        jint bpm, jint bars, jint numerator, jint denominator, jint kit, jboolean click,
+        jfloatArray params, jlongArray notes) {
     auto engine = std::make_unique<Engine>();
     engine->audio = std::make_shared<Renderer>();
     if (!offline && !engine->open(SharingMode::Exclusive) && !engine->open(SharingMode::Shared)) return 0;
@@ -153,7 +163,7 @@ JNIEXPORT jlong JNICALL JNI_FN(create)(JNIEnv* env, jobject, jboolean offline,
     audio.processor = std::make_unique<Processor>(engine->sampleRate);
     auto& player = audio.processor->transport;
     player.setBpm(bpm);
-    player.setBars(bars);
+    player.setLoop(bars, numerator, denominator);
     player.setKit(kit);
     player.setMetronome(click && !offline);
     std::array<float, Mixer::kPads * 3> levels{};
@@ -163,12 +173,15 @@ JNIEXPORT jlong JNICALL JNI_FN(create)(JNIEnv* env, jobject, jboolean offline,
     }
     Pattern pattern;
     pattern.count = std::min(Pattern::kMaxEvents, static_cast<int>(env->GetArrayLength(notes)));
-    std::array<jint, Pattern::kMaxEvents> data;
-    env->GetIntArrayRegion(notes, 0, pattern.count, data.data());
+    std::array<jlong, Pattern::kMaxEvents> data;
+    env->GetLongArrayRegion(notes, 0, pattern.count, data.data());
     for (int i = 0; i < pattern.count; ++i) {
-        pattern.events[i] = {static_cast<uint32_t>(data[i]) >> 5, data[i] & 31};
+        pattern.events[i] = {static_cast<uint32_t>(data[i] >> 5), static_cast<int>(data[i] & 31)};
     }
     player.importPattern(pattern);
+    // The editor must know which notes would be trimmed even if the device
+    // hasn't requested its first block of audio yet.
+    if (!offline) audio.publishPattern();
     return reinterpret_cast<jlong>(engine.release());
 }
 
@@ -200,7 +213,7 @@ JNIEXPORT jboolean JNICALL JNI_FN(send)(JNIEnv*, jobject, jlong id, jint op,
     return get(id)->audio->push({op, arg, a, b, c});
 }
 
-JNIEXPORT jintArray JNICALL JNI_FN(poll)(JNIEnv* env, jobject, jlong id, jintArray status) {
+JNIEXPORT jlongArray JNICALL JNI_FN(poll)(JNIEnv* env, jobject, jlong id, jintArray status) {
     auto& engine = *get(id);
     auto& audio = *engine.audio;
     const jint data[]{audio.flags.load(), audio.position.load(), audio.flashes.exchange(0),
@@ -211,7 +224,7 @@ JNIEXPORT jintArray JNICALL JNI_FN(poll)(JNIEnv* env, jobject, jlong id, jintArr
     return encode(env, audio.snapshots[audio.reader]);
 }
 
-JNIEXPORT jintArray JNICALL JNI_FN(close)(JNIEnv* env, jobject, jlong id) {
+JNIEXPORT jlongArray JNICALL JNI_FN(close)(JNIEnv* env, jobject, jlong id) {
     std::unique_ptr<Engine> engine(get(id));
     auto audio = engine->audio;
     engine.reset();

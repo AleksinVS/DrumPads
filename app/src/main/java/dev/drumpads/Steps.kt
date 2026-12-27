@@ -50,17 +50,17 @@ private fun trackColor(pad: Int) = when (pad) {
     else -> Color(0xFFACA3FA)
 }
 
-private const val StepsPerBar = 16
-private const val TicksPerStep = 250_000
-
 // Keep the recorded hits at their original times. Only the displayed cell
 // is rounded, using the same wrap rule as Transport::toggleStep.
-private fun stepMasks(pattern: IntArray, bars: Int): IntArray {
-    val masks = IntArray(bars * StepsPerBar)
+internal fun stepMasks(pattern: LongArray, loop: LoopSpec): IntArray {
+    val masks = IntArray(loop.totalSteps)
+    val ticks = LoopSpec.TICKS_PER_STEP
     for (event in pattern) {
         val tick = event ushr 5
-        val pad = event and 31
-        val step = ((tick + TicksPerStep / 2) / TicksPerStep) % masks.size
+        // A snapshot from before a loop resize can still be in flight.
+        if (tick >= loop.ticks) continue
+        val pad = event.toInt() and 31
+        val step = (((tick + ticks / 2) / ticks) % masks.size).toInt()
         masks[step] = masks[step] or (1 shl pad)
     }
     return masks
@@ -68,13 +68,20 @@ private fun stepMasks(pattern: IntArray, bars: Int): IntArray {
 
 @Composable
 internal fun Steps(studio: Studio) {
-    val bars = studio.bars
+    val loop = studio.loop
+    // Both horizontal scrollers and the bar selection belong to this meter.
+    key(loop) { Sequencer(studio, loop) }
+}
+
+@Composable
+private fun Sequencer(studio: Studio, loop: LoopSpec) {
+    val steps = loop.stepsPerBar
     var selected by rememberSaveable { mutableIntStateOf(0) }
-    val bar = selected.coerceIn(0, bars - 1)
-    val notes = remember(studio.pattern, bars) { stepMasks(studio.pattern, bars) }
-    val head = remember(studio, bars) {
+    val bar = selected.coerceIn(0, loop.bars - 1)
+    val notes = remember(studio.pattern, loop) { stepMasks(studio.pattern, loop) }
+    val head = remember(studio, loop) {
         derivedStateOf {
-            val total = bars * StepsPerBar
+            val total = loop.totalSteps
             if (studio.playing) (studio.progress * total).toInt().coerceIn(0, total - 1) else -1
         }
     }
@@ -84,19 +91,20 @@ internal fun Steps(studio: Studio) {
         val typeScale = LocalDensity.current.fontScale.coerceIn(1f, 1.35f)
         val label = minOf(100.dp * typeScale, maxWidth * 0.39f)
         val available = maxWidth - label
-        // Show two beats on most phones and all four when there is room.
-        val sheet = when {
-            available >= 560.dp -> available
-            else -> maxOf(544.dp, available * 2)
-        }
+        // Fit complete beats where possible. A narrow screen can show part
+        // of a half-note beat, but arrows must never skip unseen cells.
+        val capacity = (available / (34.dp * typeScale)).toInt().coerceAtLeast(1)
+        val stride = minOf(loop.stepsPerBeat, capacity)
+        val visible = minOf(steps, capacity / stride * stride)
+        val sheet = if (visible == steps) available else available * steps / visible
         val height = if (compact) 40.dp else 48.dp
-        val first = bar * StepsPerBar
+        val first = bar * steps
         val scope = rememberCoroutineScope()
         Column(Modifier.fillMaxSize()) {
-            BarSelector(bars, bar, head, height) { selected = it }
+            BarSelector(loop, bar, head, height) { selected = it }
             Row(Modifier.height(if (compact) 32.dp else 40.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (sheet > available) {
-                    StepArrows(label, scroll, sheet / 4) { position ->
+                if (visible < steps) {
+                    StepArrows(label, scroll, sheet * stride / steps) { position ->
                         scope.launch { scroll.animateScrollTo(position) }
                     }
                 } else {
@@ -104,15 +112,16 @@ internal fun Steps(studio: Studio) {
                 }
                 Row(
                     Modifier.horizontalScroll(scroll).width(sheet).fillMaxHeight()
-                        .playhead(head, first, ruler = true),
+                        .playhead(head, first, steps, ruler = true),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    repeat(StepsPerBar) { i ->
+                    repeat(steps) { i ->
+                        val beat = i % loop.stepsPerBeat == 0
                         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                             Text(
                                 (i + 1).toString(), fontSize = 12.sp,
-                                color = if (i % 4 == 0) Paper else Subtle,
-                                fontWeight = if (i % 4 == 0) FontWeight.Bold else FontWeight.Normal
+                                color = if (beat) Paper else Subtle,
+                                fontWeight = if (beat) FontWeight.Bold else FontWeight.Normal
                             )
                         }
                     }
@@ -139,14 +148,15 @@ internal fun Steps(studio: Studio) {
                         }
                         Row(
                             Modifier.horizontalScroll(scroll).width(sheet).fillMaxHeight()
-                                .playhead(head, first, ruler = false)
+                                .playhead(head, first, steps, ruler = false)
                         ) {
-                            repeat(StepsPerBar) { i ->
+                            repeat(steps) { i ->
                                 val step = first + i
+                                val beat = i % loop.stepsPerBeat == 0
                                 val on = (notes[step] and (1 shl pad)) != 0
                                 val fill = when {
                                     on -> accent
-                                    i % 4 == 0 -> Color(0xFF34383C)
+                                    beat -> Color(0xFF34383C)
                                     else -> Raised
                                 }
                                 Box(
@@ -161,7 +171,7 @@ internal fun Steps(studio: Studio) {
                                                 studio.command(Cmd.Hit, pad)
                                             }
                                         }
-                                        .padding(start = if (i % 4 == 0) 4.dp else 2.dp, end = 2.dp,
+                                        .padding(start = if (beat) 4.dp else 2.dp, end = 2.dp,
                                             top = 2.dp, bottom = 2.dp)
                                         .background(fill, RoundedCornerShape(7.dp)),
                                     contentAlignment = Alignment.Center
@@ -178,11 +188,11 @@ internal fun Steps(studio: Studio) {
 }
 
 // Observe the advancing cursor during drawing only, independently from edits.
-private fun Modifier.playhead(head: State<Int>, first: Int, ruler: Boolean) = drawWithContent {
+private fun Modifier.playhead(head: State<Int>, first: Int, steps: Int, ruler: Boolean) = drawWithContent {
     drawContent()
     val column = head.value - first
-    if (column in 0 until StepsPerBar) {
-        val width = size.width / StepsPerBar
+    if (column in 0 until steps) {
+        val width = size.width / steps
         val height = if (ruler) 3.dp.toPx() else size.height
         drawRect(
             if (ruler) Peach else Paper.copy(alpha = 0.16f),
@@ -192,13 +202,14 @@ private fun Modifier.playhead(head: State<Int>, first: Int, ruler: Boolean) = dr
 }
 
 @Composable
-private fun BarSelector(bars: Int, bar: Int, head: State<Int>, height: Dp, onSelect: (Int) -> Unit) {
+private fun BarSelector(loop: LoopSpec, bar: Int, head: State<Int>, height: Dp, onSelect: (Int) -> Unit) {
+    val steps = loop.stepsPerBar
     Row(Modifier.fillMaxWidth().height(height), verticalAlignment = Alignment.CenterVertically) {
-        Text("Такт", color = Paper, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        Text("Такт ${bar + 1}/${loop.bars}", color = Paper, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
         Row(
             Modifier.weight(1f).padding(horizontal = 8.dp).horizontalScroll(rememberScrollState()).selectableGroup()
         ) {
-            repeat(bars) { index ->
+            repeat(loop.bars) { index ->
                 val active = index == bar
                 Box(
                     Modifier.width(44.dp).fillMaxHeight().padding(horizontal = 2.dp, vertical = 3.dp)
@@ -207,12 +218,12 @@ private fun BarSelector(bars: Int, bar: Int, head: State<Int>, height: Dp, onSel
                         .selectable(active, role = Role.Tab) { onSelect(index) }
                         .drawWithContent {
                             drawContent()
-                            val step = head.value - index * StepsPerBar
-                            if (step in 0 until StepsPerBar) {
+                            val step = head.value - index * steps
+                            if (step in 0 until steps) {
                                 drawRect(
                                     if (active) Ground else Peach,
                                     Offset(0f, size.height - 4.dp.toPx()),
-                                    Size(size.width * (step + 1) / StepsPerBar, 4.dp.toPx())
+                                    Size(size.width * (step + 1) / steps, 4.dp.toPx())
                                 )
                             }
                         },
@@ -223,13 +234,13 @@ private fun BarSelector(bars: Int, bar: Int, head: State<Int>, height: Dp, onSel
                 }
             }
         }
-        Text("1/16", color = Subtle, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        Text("Шаг 1/16", color = Subtle, fontSize = 12.sp, fontWeight = FontWeight.Medium)
     }
 }
 
 @Composable
 private fun StepArrows(label: Dp, scroll: ScrollState, beat: Dp, jump: (Int) -> Unit) {
-    val stride = with(LocalDensity.current) { beat.roundToPx() }
+    val stride = with(LocalDensity.current) { beat.roundToPx().coerceAtLeast(1) }
     Row(Modifier.width(label).fillMaxHeight()) {
         for (forward in listOf(false, true)) {
             val enabled = if (forward) scroll.canScrollForward else scroll.canScrollBackward

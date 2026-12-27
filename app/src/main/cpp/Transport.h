@@ -16,8 +16,8 @@ struct HitEvent {
 // to the session. Set them before importing a pattern on another renderer.
 struct Pattern {
     static constexpr int kMaxEvents = 2048;
-    static constexpr uint32_t kTicksPerBeat = 1000000;
-    static constexpr uint32_t kTicksPerStep = kTicksPerBeat / 4;
+    static constexpr uint32_t kTicksPerQuarter = 1000000;
+    static constexpr uint32_t kTicksPerStep = kTicksPerQuarter / 4;
     int count = 0;
     std::array<HitEvent, kMaxEvents> events{};
 };
@@ -32,7 +32,9 @@ public:
     void setPad(int pad, float gain, float pan, float pitchSemitones) noexcept;
     void setKit(int kit) noexcept { kit_ = kit; }
     void setBpm(int bpm) noexcept;
-    void setBars(int bars) noexcept;
+    // Applies the meter and length together. Changes stop playback and trim
+    // only hits at or beyond the new end. BPM always counts quarter notes.
+    void setLoop(int bars, int numerator, int denominator) noexcept;
     void setMetronome(bool enabled) noexcept;
 
     void hit(int pad) noexcept;
@@ -82,11 +84,12 @@ private:
     bool metronome_ = false;
 
     // Rational musical clock. One tick = 60 * sampleRate units, and one
-    // output frame advances by BPM * kTicksPerBeat units. Carry fractional
+    // output frame advances by BPM * kTicksPerQuarter units. Carry fractional
     // frames over loop boundaries, even across a tempo change.
     const int64_t unitsPerTick_;
-    const int64_t unitsPerBeat_;
-    int64_t step_ = 120LL * Pattern::kTicksPerBeat;
+    int64_t step_ = 120LL * Pattern::kTicksPerQuarter;
+    int beatsPerBar_ = 4;
+    int64_t unitsPerBeat_;
     int64_t loop_;
     int64_t position_ = 0;
     int64_t recordLeft_ = 0;

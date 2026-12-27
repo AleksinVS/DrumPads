@@ -20,18 +20,18 @@ internal val kits = listOf("Studio", "Pulse", "Dust")
 internal data class Level(val gain: Float = 1f, val pan: Float = 0f, val pitch: Float = 0f)
 
 // The action order is shared with AudioEngine.cpp.
-internal enum class Cmd { Hit, Play, Stop, Record, Clear, Tempo, Bars, Click, Kit, Pad, Step }
+internal enum class Cmd { Hit, Play, Stop, Record, Clear, Tempo, Loop, Click, Kit, Pad, Step }
 
 internal object Native {
     init { System.loadLibrary("drumpads") }
-    external fun create(offline: Boolean, bpm: Int, bars: Int, kit: Int, click: Boolean,
-                        params: FloatArray, notes: IntArray): Long
+    external fun create(offline: Boolean, bpm: Int, bars: Int, numerator: Int, denominator: Int,
+                        kit: Int, click: Boolean, params: FloatArray, notes: LongArray): Long
     external fun sample(id: Long, pad: Int, rate: Int, data: FloatArray): Boolean
     external fun start(id: Long): Int
     external fun render(id: Long, output: FloatArray, frames: Int)
     external fun send(id: Long, op: Int, arg: Int, a: Float, b: Float, c: Float): Boolean
-    external fun poll(id: Long, status: IntArray): IntArray?
-    external fun close(id: Long): IntArray
+    external fun poll(id: Long, status: IntArray): LongArray?
+    external fun close(id: Long): LongArray
 }
 
 internal class Studio(private val context: Context) {
@@ -45,11 +45,15 @@ internal class Studio(private val context: Context) {
     private val status = IntArray(6)
     private val autosave = Runnable {
         val snapshot = pattern
-        worker.execute { saveLoop(snapshot) }
+        val spec = loop
+        worker.execute { saveLoop(spec, snapshot) }
     }
 
-    private fun saveLoop(snapshot: IntArray) {
-        prefs.edit().putString("notes", snapshot.joinToString(",")).commit()
+    private fun saveLoop(spec: LoopSpec, snapshot: LongArray) {
+        prefs.edit().putInt("bars", spec.bars)
+            .putInt("numerator", spec.numerator)
+            .putInt("denominator", spec.denominator)
+            .putString("notes", snapshot.joinToString(",")).commit()
     }
 
     var count by mutableIntStateOf(prefs.getInt("count", 12).coerceIn(1, names.size))
@@ -58,7 +62,11 @@ internal class Studio(private val context: Context) {
         private set
     var bpm by mutableIntStateOf(prefs.getInt("bpm", 120).coerceIn(50, 220))
         private set
-    var bars by mutableIntStateOf(prefs.getInt("bars", 2))
+    var loop by mutableStateOf(LoopSpec(
+        bars = prefs.getInt("bars", 2),
+        numerator = prefs.getInt("numerator", 4),
+        denominator = prefs.getInt("denominator", 4)
+    ))
         private set
     var click by mutableStateOf(prefs.getBoolean("click", false))
         private set
@@ -67,7 +75,7 @@ internal class Studio(private val context: Context) {
     }.toMutableStateList()
     var custom by mutableStateOf(emptySet<Int>())
         private set
-    var pattern by mutableStateOf(IntArray(0))
+    var pattern by mutableStateOf(LongArray(0))
         private set
     var progress by mutableFloatStateOf(0f)
         private set
@@ -126,11 +134,22 @@ internal class Studio(private val context: Context) {
         command(Cmd.Tempo, bpm)
     }
 
-    fun length(value: Int) {
-        if (pattern.isNotEmpty() || recording) return
-        bars = value
-        command(Cmd.Bars, bars)
-        prefs.edit().putInt("bars", value).apply()
+    fun changeLoop(value: LoopSpec, confirmedTrim: Int): Boolean {
+        if (value == loop) return true
+        tick()
+        if (!ready || recording) return false
+        val trim = value.trimmedCount(pattern)
+        if (trim != confirmedTrim) return false
+        if (!Native.send(handle, Cmd.Loop.ordinal, value.bars, value.numerator.toFloat(),
+                value.denominator.toFloat(), 0f)) {
+            notifyUser("Слишком много одновременных команд")
+            return false
+        }
+        loop = value
+        if (trim > 0) pattern = pattern.copyOf(pattern.size - trim)
+        main.removeCallbacks(autosave)
+        autosave.run()
+        return true
     }
 
     fun toggleClick() {
@@ -179,13 +198,16 @@ internal class Studio(private val context: Context) {
         }
     }
 
-    private data class Setup(val bpm: Int, val bars: Int, val kit: Int, val click: Boolean, val levels: FloatArray)
-    private fun setup() = Setup(bpm, bars, kit, click, levels.flatMap { listOf(it.gain, it.pan, it.pitch) }.toFloatArray())
+    private data class Setup(val bpm: Int, val loop: LoopSpec, val kit: Int, val click: Boolean, val levels: FloatArray)
+    private fun setup() = Setup(bpm, loop, kit, click, levels.flatMap { listOf(it.gain, it.pan, it.pitch) }.toFloatArray())
     private fun sampleFile(pad: Int) = AtomicFile(File(context.filesDir, "pad-$pad.wav"))
 
     private fun open(config: Setup, offline: Boolean, loaded: MutableSet<Int>): Long {
-        val notes = prefs.getString("notes", "").orEmpty().split(',').mapNotNull { it.toIntOrNull() }.toIntArray()
-        val id = Native.create(offline, config.bpm, config.bars, config.kit, config.click, config.levels, notes)
+        // Earlier 4/4 projects stored the same decimal codes as 32-bit integers.
+        val notes = prefs.getString("notes", "").orEmpty().split(',').mapNotNull { it.toLongOrNull() }.toLongArray()
+        val spec = config.loop
+        val id = Native.create(offline, config.bpm, spec.bars, spec.numerator, spec.denominator,
+            config.kit, config.click, config.levels, notes)
         if (id == 0L) throw IOException("Не удалось открыть аудиовыход")
         try {
             for (i in names.indices) {
@@ -243,11 +265,12 @@ internal class Studio(private val context: Context) {
         flags = 0
         progress = 0f
         saveSettings()
+        val spec = loop
         worker.execute {
             if (workerHandle != 0L) {
                 val notes = Native.close(workerHandle)
                 workerHandle = 0L
-                saveLoop(notes)
+                saveLoop(spec, notes)
             }
         }
     }

@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
+import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
@@ -158,30 +159,9 @@ private fun Workstation(s: Studio) {
                     }
                     if (s.custom.isNotEmpty()) Note("Собственные сэмплы остаются на своих пэдах при смене набора.")
                 }
-                Panel.Tempo -> Sheet("Темп и длина лупа", close) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween) {
-                        Choice("−", false, Modifier.width(52.dp)) { s.tempo(s.bpm - 1) }
-                        Text("${s.bpm} BPM", fontSize = 23.sp, fontWeight = FontWeight.Bold)
-                        Choice("+", false, Modifier.width(52.dp)) { s.tempo(s.bpm + 1) }
-                    }
-                    Slider(s.bpm.toFloat(), { s.tempo(it.roundToInt()) }, valueRange = 50f..220f)
-                    Text("Такты  ·  4/4", color = muted)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for (value in listOf(1, 2, 4, 8)) {
-                            Choice("$value", s.bars == value, Modifier.weight(1f),
-                                s.pattern.isEmpty() && !s.recording) { s.length(value) }
-                        }
-                    }
-                    if (s.pattern.isNotEmpty() || s.recording) Note("Длину можно менять до записи первого удара или после очистки лупа.")
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Метроном")
-                        Switch(s.click, { s.toggleClick() })
-                    }
-                }
+                Panel.Tempo -> LoopSettings(s, close)
                 Panel.Menu -> Sheet("Текущий луп", close) {
-                    Text("${s.pattern.size} ударов  ·  ${s.bpm} BPM  ·  ${s.bars} такт.  ·  4/4", color = mint)
+                    Text("${hitCount(s.pattern.size)}  ·  ${s.bpm} BPM  ·  ${s.loop.bars} такт.  ·  ${s.loop.signature}", color = mint)
                     Choice("Сохранить WAV", false, Modifier.fillMaxWidth(), s.pattern.isNotEmpty() && s.ready) {
                         close()
                         export.launch("DrumPads-${kits[s.kit]}-${s.bpm}.wav")
@@ -267,20 +247,118 @@ private fun Pages(page: Int, update: (Int) -> Unit, modifier: Modifier) {
 }
 
 @Composable
+private fun NumberRow(label: String, value: Int, range: IntRange, update: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f), fontSize = 15.sp)
+        Choice("−", false, Modifier.width(46.dp).semantics { contentDescription = "Уменьшить — $label" },
+            value > range.first) { update(value - 1) }
+        Box(Modifier.width(58.dp), contentAlignment = Alignment.Center) {
+            Text("$value", fontSize = 21.sp, fontWeight = FontWeight.Bold)
+        }
+        Choice("+", false, Modifier.width(46.dp).semantics { contentDescription = "Увеличить — $label" },
+            value < range.last) { update(value + 1) }
+    }
+}
+
+private fun hitCount(n: Int) = when {
+    n % 100 in 11..14 -> "$n ударов"
+    n % 10 == 1 -> "$n удар"
+    n % 10 in 2..4 -> "$n удара"
+    else -> "$n ударов"
+}
+
+@Composable
+private fun LoopSettings(s: Studio, close: () -> Unit) {
+    var bpm by rememberSaveable { mutableIntStateOf(s.bpm) }
+    var bars by rememberSaveable { mutableIntStateOf(s.loop.bars) }
+    var top by rememberSaveable { mutableIntStateOf(s.loop.numerator) }
+    var bottom by rememberSaveable { mutableIntStateOf(s.loop.denominator) }
+    var click by rememberSaveable { mutableStateOf(s.click) }
+    var confirm by remember { mutableStateOf(false) }
+    val spec = LoopSpec(bars, top, bottom)
+    val trim = spec.trimmedCount(s.pattern)
+    val canApply = s.ready && (spec == s.loop || !s.recording)
+    fun applyChanges() {
+        if (!s.changeLoop(spec, trim)) return
+        if (bpm != s.bpm) s.tempo(bpm)
+        if (click != s.click) s.toggleClick()
+        close()
+    }
+    if (confirm && trim > 0) {
+        Sheet("Укоротить луп?", { confirm = false }) {
+            Note("При обрезке приложение удалит ${hitCount(trim)} за новой границей лупа. Остальные удары сохранят свои позиции.")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Choice("Назад", false, Modifier.weight(1f)) { confirm = false }
+                Choice("Обрезать", true, Modifier.weight(1f), canApply) { applyChanges() }
+            }
+        }
+        return
+    }
+    Sheet("Темп и размер", close) {
+        NumberRow("Темп, BPM", bpm, 50..220) { bpm = it }
+        Slider(bpm.toFloat(), { bpm = it.roundToInt() }, valueRange = 50f..220f,
+            modifier = Modifier.semantics { contentDescription = "Темп в четвертях в минуту" })
+        if (s.recording) {
+            Note("Завершите запись, чтобы изменить число тактов и размер.")
+        } else {
+            NumberRow("Тактов", bars, LoopSpec.BAR_RANGE) { bars = it }
+            Slider(bars.toFloat(), { bars = it.roundToInt() }, valueRange = 1f..32f, steps = 30,
+                modifier = Modifier.semantics { contentDescription = "Количество тактов" })
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Размер", fontWeight = FontWeight.SemiBold)
+                Text(spec.signature, color = mint, fontWeight = FontWeight.Bold)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for ((n, d) in listOf(3 to 4, 4 to 4, 6 to 8, 7 to 8)) {
+                    Choice("$n/$d", top == n && bottom == d, Modifier.weight(1f)) {
+                        top = n
+                        bottom = d
+                    }
+                }
+            }
+            NumberRow("Долей в такте", top, LoopSpec.BEAT_RANGE) { top = it }
+            Text("Длительность доли", fontSize = 15.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (d in LoopSpec.DENOMINATORS) {
+                    Choice("1/$d", bottom == d, Modifier.weight(1f)) { bottom = d }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Метроном")
+            Switch(click, { click = it }, Modifier.semantics { contentDescription = "Метроном" })
+        }
+        val duration = String.format(Locale.forLanguageTag("ru"), "%.2f", spec.secondsAt(bpm))
+        Text("${spec.bars} такт.  ·  ${spec.signature}  ·  $duration с", color = mint, fontSize = 15.sp)
+        if (trim > 0) Note("При такой длине придётся удалить ${hitCount(trim)}. Потребуется подтверждение.")
+        else if (spec != s.loop && s.playing) Note("При смене длины или размера воспроизведение остановится.")
+        Choice("Применить", true, Modifier.fillMaxWidth(), canApply) {
+            if (trim > 0) confirm = true else applyChanges()
+        }
+    }
+}
+
+@Composable
 private fun Controls(s: Studio, wide: Boolean, tempo: () -> Unit, erase: () -> Unit) {
+    val loop = s.loop
     Column(Modifier.fillMaxWidth().padding(vertical = if (wide) 6.dp else 12.dp),
         verticalArrangement = Arrangement.spacedBy(if (wide) 4.dp else 9.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Настроить такты и размер",
+            onClick = tempo).heightIn(min = if (wide) 24.dp else 32.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Canvas(Modifier.weight(1f).height(6.dp)) {
-                val steps = s.bars * 4
-                val step = (s.progress * steps).toInt()
+                // When individual beats no longer fit, show one segment per bar.
+                val beats = loop.bars * loop.numerator
+                val byBar = size.width < 5.dp.toPx() * beats
+                val steps = if (byBar) loop.bars else beats
+                val step = (s.progress * steps).toInt().coerceAtMost(steps - 1)
                 val dx = size.width / steps
                 repeat(steps) { i ->
                     val color = when {
                         s.playing && i == step -> if (s.recording) recordRed else mint
                         s.playing && i < step -> if (s.recording) recordRed.copy(alpha = .55f) else mint.copy(alpha = .5f)
-                        i % 4 == 0 -> Color(0xFF696E70)
+                        byBar || i % loop.numerator == 0 -> Color(0xFF696E70)
                         else -> Color(0xFF36393E)
                     }
                     drawRoundRect(color, Offset(i * dx, 0f), Size(dx * .83f, size.height), CornerRadius(3f))
@@ -290,8 +368,9 @@ private fun Controls(s: Studio, wide: Boolean, tempo: () -> Unit, erase: () -> U
                 s.full -> "Лимит ударов"
                 s.armed -> "Жду первый удар"
                 s.recording -> "Запись"
-                else -> "${s.bars} такт.  ·  4/4"
-            }, color = if (s.recording) recordRed else muted, fontSize = 12.sp)
+                else -> "${loop.bars} такт.  ·  ${loop.signature}"
+            }, color = if (s.recording) recordRed else ink, fontSize = 14.sp)
+            Icon(Icons.Default.ArrowDropDown, null, Modifier.size(18.dp), tint = muted)
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween) {

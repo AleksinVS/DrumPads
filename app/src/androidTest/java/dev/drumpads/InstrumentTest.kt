@@ -53,14 +53,15 @@ class InstrumentTest {
         }
     }
 
-    private fun engine(offline: Boolean, events: IntArray): Long {
+    private fun engine(offline: Boolean, events: LongArray, loop: LoopSpec = LoopSpec(1)): Long {
         val settings = FloatArray(25 * 3) { if (it % 3 == 0) 1f else 0f }
-        return Native.create(offline, 120, 1, 0, false, settings, events).also { assertNotEquals(0L, it) }
+        return Native.create(offline, 120, loop.bars, loop.numerator, loop.denominator,
+            0, false, settings, events).also { assertNotEquals(0L, it) }
     }
 
     @Test
     fun importedSampleRendersInStereoAndRoundTripsLastPad() {
-        val id = engine(true, intArrayOf(24))
+        val id = engine(true, longArrayOf(24))
         try {
             assertTrue(Native.sample(id, 24, 48000, FloatArray(480) { .5f }))
             assertEquals(96000, Native.start(id))
@@ -69,13 +70,13 @@ class InstrumentTest {
             assertTrue(block.take(960).any { it > .01f })
             assertTrue(block.drop(960).all { it == 0f })
         } finally {
-            assertArrayEquals(intArrayOf(24), Native.close(id))
+            assertArrayEquals(longArrayOf(24), Native.close(id))
         }
     }
 
     @Test
     fun liveStreamConsumesFirstStrikeAndPublishesTheRecording() {
-        val id = engine(false, intArrayOf())
+        val id = engine(false, longArrayOf())
         try {
             assertTrue(Native.start(id) > 0)
             assertTrue(Native.send(id, Cmd.Record.ordinal, 0, 0f, 0f, 0f))
@@ -85,7 +86,7 @@ class InstrumentTest {
             while (SystemClock.elapsedRealtime() < end) {
                 val notes = Native.poll(id, status)
                 if (notes != null && notes.isNotEmpty()) {
-                    assertArrayEquals(intArrayOf(6), notes)
+                    assertArrayEquals(longArrayOf(6), notes)
                     assertTrue(status[4] > 0)
                     return
                 }
@@ -94,6 +95,43 @@ class InstrumentTest {
             fail("No recording published by Oboe")
         } finally {
             Native.close(id)
+        }
+    }
+
+    @Test
+    fun oddMeterExportsThreeCompleteBarsOfSevenEighths() {
+        val id = engine(true, longArrayOf(0), LoopSpec(3, 7, 8))
+        try {
+            val frames = Native.start(id)
+            assertEquals(252000, frames)
+            val wav = java.io.ByteArrayOutputStream()
+            Wave.write(wav, 48000, frames) { output, count -> Native.render(id, output, count) }
+            assertEquals(44 + 4 * frames, wav.size())
+        } finally {
+            Native.close(id)
+        }
+    }
+
+    @Test
+    fun lastStepSurvivesLongLoopAndLiveMeterCommand() {
+        val last = (1_023_750_000L shl 5) or 24L
+        val spec = LoopSpec(32, 16, 2)
+        val editor = engine(false, longArrayOf(6))
+        val notes: LongArray
+        try {
+            // Prompting about clipped events cannot depend on the first callback.
+            assertArrayEquals(longArrayOf(6), Native.poll(editor, IntArray(6)))
+            assertTrue(Native.send(editor, Cmd.Loop.ordinal, 32, 16f, 2f, 0f))
+            assertTrue(Native.send(editor, Cmd.Step.ordinal, 24, 4095f, 0f, 0f))
+        } finally {
+            notes = Native.close(editor)
+        }
+        assertArrayEquals(longArrayOf(6, last), notes)
+        val id = engine(true, notes, spec)
+        try {
+            assertEquals(24_576_000, Native.start(id))
+        } finally {
+            assertArrayEquals(notes, Native.close(id))
         }
     }
 }

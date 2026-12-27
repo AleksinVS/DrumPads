@@ -28,7 +28,7 @@ Transport::Tone::Tone(float frequency, float amplitude, int sampleRate) noexcept
 Transport::Transport(int sampleRate, Mixer& mixer) noexcept
     : mixer_(mixer),
       unitsPerTick_(60LL * std::clamp(sampleRate, 8000, 192000)),
-      unitsPerBeat_(unitsPerTick_ * Pattern::kTicksPerBeat),
+      unitsPerBeat_(unitsPerTick_ * Pattern::kTicksPerQuarter),
       loop_(8 * unitsPerBeat_),
       beatTone_(1050, 0.18f, sampleRate),
       accentTone_(1550, 0.25f, sampleRate),
@@ -39,14 +39,19 @@ void Transport::setPad(int pad, float gain, float pan, float pitch) noexcept {
 }
 
 void Transport::setBpm(int bpm) noexcept {
-    step_ = static_cast<int64_t>(std::clamp(bpm, 50, 220)) * Pattern::kTicksPerBeat;
+    step_ = static_cast<int64_t>(std::clamp(bpm, 50, 220)) * Pattern::kTicksPerQuarter;
 }
 
-void Transport::setBars(int bars) noexcept {
-    if (bars != 1 && bars != 2 && bars != 4 && bars != 8) return;
-    const int64_t length = bars * 4 * unitsPerBeat_;
-    if (length == loop_) return;
+void Transport::setLoop(int bars, int numerator, int denominator) noexcept {
+    if (bars < 1 || bars > 32 || numerator < 1 || numerator > 16) return;
+    if (denominator != 2 && denominator != 4 && denominator != 8 && denominator != 16) return;
+    const int64_t beat = unitsPerTick_ * (4 * Pattern::kTicksPerQuarter / denominator);
+    const int64_t length = bars * numerator * beat;
+    // Equal-duration meters (e.g. 3/4 and 6/8) still have different clicks.
+    if (length == loop_ && beat == unitsPerBeat_ && numerator == beatsPerBar_) return;
     stop();
+    beatsPerBar_ = numerator;
+    unitsPerBeat_ = beat;
     loop_ = length;
     while (pattern_.count > 0 &&
            pattern_.events[pattern_.count - 1].tick * unitsPerTick_ >= loop_) {
@@ -189,7 +194,7 @@ void Transport::addClick(float* output, int frames) noexcept {
 
 void Transport::playDue() noexcept {
     if (nextBeat_ * unitsPerBeat_ <= position_) {
-        if (metronome_) startClick(nextBeat_ % 4 == 0);
+        if (metronome_) startClick(nextBeat_ % beatsPerBar_ == 0);
         ++nextBeat_;
     }
     // At a different sample rate or tempo the last tick of an imported

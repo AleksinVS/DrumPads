@@ -15,7 +15,7 @@ using pads::Transport;
 constexpr int kRate = 48000;
 constexpr int kBeat = kRate / 2;
 constexpr int kBar = kBeat * 4;
-constexpr uint32_t kQuarter = Pattern::kTicksPerBeat;
+constexpr uint32_t kQuarter = Pattern::kTicksPerQuarter;
 
 void check(bool value, int line) {
     if (!value) {
@@ -37,7 +37,7 @@ void advance(Transport& t, int frames) {
 void firstTakeAndOverdub(Mixer& mixer) {
     Transport t(kRate, mixer);
     CHECK(t.loopFrames() == 2 * kBar);
-    t.setBars(1);
+    t.setLoop(1, 4, 4);
     t.record();
     advance(t, 123);
     t.hit(-1);
@@ -94,7 +94,7 @@ void firstTakeAndOverdub(Mixer& mixer) {
 
 void boundaries(Mixer& mixer) {
     Transport t(kRate, mixer);
-    t.setBars(1);
+    t.setLoop(1, 4, 4);
     Pattern p;
     p.count = 1;
     p.events[0] = {4 * kQuarter - 1, 24};
@@ -107,12 +107,13 @@ void boundaries(Mixer& mixer) {
     CHECK(t.takeFlashes() == (1u << 24));
 
     p.events[0].tick = 0;
+    t.setLoop(3, 7, 8);
     t.importPattern(p);
     t.setBpm(137);
     t.play();
     int total = 0;
     for (int pass = 0; pass <= 40; ++pass) {
-        const int at = (pass * 4 * kRate * 60 + 136) / 137;
+        const int at = static_cast<int>((pass * 21LL * kRate * 30 + 136) / 137);
         advance(t, at - total);
         CHECK(!t.takeFlashes()); // No early hits, even after 40 fractional wraps.
         advance(t, 1);
@@ -124,7 +125,7 @@ void boundaries(Mixer& mixer) {
 
 void tempoAndClick(Mixer& mixer) {
     Transport t(kRate, mixer);
-    t.setBars(1);
+    t.setLoop(1, 4, 4);
     t.setMetronome(true);
     t.play();
     std::vector<float> output(2 * kBeat);
@@ -144,9 +145,100 @@ void tempoAndClick(Mixer& mixer) {
     t.clear();
 }
 
+void meterClicks(Mixer& mixer) {
+    Transport t(kRate, mixer);
+    t.setMetronome(true);
+    auto verify = [&](int bars, int beats, int denominator) {
+        t.setLoop(bars, beats, denominator);
+        CHECK(!t.isPlaying() && t.progress() == 0);
+        t.play();
+        const int interval = 4 * kBeat / denominator;
+        std::vector<float> output(2 * interval);
+        float downbeat = 0;
+        for (int i = 0; i < bars * beats; ++i) {
+            t.render(output.data(), interval);
+            if (i == 0) downbeat = output[0];
+            CHECK(output[0] > 0);
+            CHECK(i % beats == 0 ? output[0] == downbeat : output[0] < downbeat);
+            CHECK(std::all_of(output.begin() + 2 * (kRate / 80), output.end(),
+                              [](float sample) { return sample == 0; }));
+        }
+        CHECK(t.progress() == 0);
+    };
+    verify(3, 3, 4);
+    verify(3, 6, 8); // Same duration, different click spacing.
+    verify(6, 3, 8); // Same duration and spacing, different downbeats.
+    verify(2, 5, 2);
+    verify(5, 7, 16);
+    verify(1, 1, 16);
+    t.clear();
+}
+
+void changeRecordedLoop(Mixer& mixer) {
+    Transport t(kRate, mixer);
+    t.setLoop(3, 5, 16);
+    CHECK(t.loopFrames() == 15 * kBeat / 4);
+    t.record();
+    t.hit(24);
+    advance(t, 3 * kBeat - 1);
+    t.hit(1);
+    advance(t, 1);
+    t.hit(2);
+    advance(t, 3 * kBeat / 4 - 1);
+    CHECK(t.isRecording());
+    advance(t, 1);
+    CHECK(!t.isRecording() && t.isPlaying() && !t.progress());
+    t.setLoop(3, 5, 16);
+    CHECK(t.isPlaying()); // Reapplying the same settings is a no-op.
+
+    Pattern before, after;
+    t.exportPattern(before);
+    CHECK(before.count == 3 && before.events[2].tick == 3 * kQuarter);
+    t.setLoop(1, 3, 4);
+    CHECK(!t.isPlaying() && !t.progress() && t.eventCount() == 2);
+    t.setLoop(3, 7, 8);
+    t.exportPattern(after);
+    CHECK(after.count == 2 && after.events[0].tick == 0);
+    CHECK(after.events[1].tick == before.events[1].tick);
+    CHECK(after.events[1].pad == 1);
+    t.toggleStep(5, 41); // Last valid sixteenth in three 7/8 bars.
+    t.toggleStep(6, 42);
+    t.exportPattern(after);
+    CHECK(after.count == 3 && after.events[2].tick == 41 * Pattern::kTicksPerStep);
+    t.clear();
+}
+
+void loopLimits(Mixer& mixer) {
+    Transport t(kRate, mixer);
+    for (int bars = 1; bars <= 32; ++bars) {
+        for (int beats = 1; beats <= 16; ++beats) {
+            for (int denominator : {2, 4, 8, 16}) {
+                t.setLoop(bars, beats, denominator);
+                CHECK(t.loopFrames() == bars * beats * 4 * kBeat / denominator);
+            }
+        }
+    }
+    t.setLoop(32, 16, 2);
+    t.setBpm(50);
+    CHECK(t.loopFrames() == 58982400);
+    t.toggleStep(24, 4095);
+    t.toggleStep(24, 4096);
+    Pattern p;
+    t.exportPattern(p);
+    CHECK(p.count == 1 && p.events[0].tick == 1023750000u);
+    t.play();
+    t.setLoop(0, 4, 4);
+    t.setLoop(33, 4, 4);
+    t.setLoop(1, 0, 4);
+    t.setLoop(1, 17, 4);
+    for (int denominator : {0, 1, 3, 6, 32}) t.setLoop(1, 4, denominator);
+    CHECK(t.isPlaying() && t.eventCount() == 1 && t.loopFrames() == 58982400);
+    t.clear();
+}
+
 void editDuringPlayback(Mixer& mixer) {
     Transport t(kRate, mixer);
-    t.setBars(1);
+    t.setLoop(1, 4, 4);
     Pattern p;
     p.count = 4;
     p.events[0] = {0, 0};
@@ -182,7 +274,7 @@ void editDuringPlayback(Mixer& mixer) {
 
 void limits(Mixer& mixer) {
     Transport t(kRate, mixer);
-    t.setBars(8);
+    t.setLoop(8, 4, 4);
     t.setBpm(0);
     CHECK(t.loopFrames() == 32 * kRate * 60 / 50);
     t.setBpm(250);
@@ -195,7 +287,7 @@ void limits(Mixer& mixer) {
     p.events[3] = {kQuarter, 0}; // Malformed out-of-order input.
     t.importPattern(p);
     CHECK(t.eventCount() == 1);
-    t.setBars(4);
+    t.setLoop(4, 4, 4);
     CHECK(!t.eventCount());
     t.record();
     for (int i = 0; i < Pattern::kMaxEvents + 1; ++i) t.hit(24);
@@ -215,6 +307,9 @@ int main() {
     firstTakeAndOverdub(mixer);
     boundaries(mixer);
     tempoAndClick(mixer);
+    meterClicks(mixer);
+    changeRecordedLoop(mixer);
+    loopLimits(mixer);
     editDuringPlayback(mixer);
     limits(mixer);
     std::puts("Transport tests passed");
